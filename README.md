@@ -17,6 +17,13 @@ Use [RIA's ID software guidance](https://www.id.ee/en/) if you need official sup
 The project's packaging is [Apache-2.0 licensed](LICENSE); that licence does not
 relicense bundled or separately installed components.
 
+## Pre-release checklist
+
+- [x] Build verification tests passed
+- [ ] Test installation of Flatpak
+- [ ] Open eID authentication, signing operational
+- [ ] Package published on Flathub
+
 # Disclaimer of Warranty and Limitation of Liability
 
 ## Unofficial community project
