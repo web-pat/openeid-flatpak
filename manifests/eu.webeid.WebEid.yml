@@ -1,0 +1,64 @@
+app-id: eu.webeid.WebEid
+runtime: org.kde.Platform
+runtime-version: '6.11'
+sdk: org.kde.Sdk
+command: web-eid
+rename-desktop-file: web-eid.desktop
+rename-icon: web-eid
+finish-args:
+  - --socket=pcsc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  # Qt Widgets doesn't need the optional KDE desktop-integration grants
+  # inherited from org.kde.Platform. Leave host configuration private.
+  - --nofilesystem=xdg-config/kdeglobals
+  - --no-talk-name=com.canonical.AppMenu.Registrar
+  - --no-talk-name=org.kde.kconfig.notify
+  - --no-talk-name=org.kde.KGlobalSettings
+
+modules:
+  - ../modules/pcsc-lite.yml
+  - ../modules/googletest.yml
+  - name: web-eid
+    buildsystem: cmake-ninja
+    builddir: true
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=Release
+      - -DBUNDLE_XPI=OFF
+      - -DCMAKE_INSTALL_SYSCONFDIR=/app/etc
+    run-tests: true
+    test-rule: ''
+    test-commands:
+      # Only use mocked cards; never prompt for real credentials during a build.
+      - QT_QPA_PLATFORM=offscreen ctest --output-on-failure -E 'integration'
+    sources:
+      # Release asset (not GitHub's automatic source archive): contains the
+      # tagged libelectronic-id and its vendored libpcsc-cpp/libpcsc-mock.
+      - type: archive
+        url: https://github.com/web-eid/web-eid-app/releases/download/v2.10.0/web-eid-2.10.0.tar.gz
+        sha256: c695429a00044af97d42d0584343850cfd5c723ae51a9b5f2071e590a068bb23
+        x-checker-data:
+          type: json
+          is-main-source: true
+          url: https://api.github.com/repos/web-eid/web-eid-app/releases/latest
+          version-query: .tag_name | ltrimstr("v")
+          url-query: .assets[] | select(.name == ("web-eid-" + $version + ".tar.gz")) | .browser_download_url
+      - type: file
+        path: eu.webeid.WebEid.metainfo.xml
+    post-install:
+      - install -Dm644 ../eu.webeid.WebEid.metainfo.xml /app/share/metainfo/eu.webeid.WebEid.metainfo.xml
+      - install -Dm644 ../LICENSE /app/share/licenses/web-eid/LICENSE
+      - install -Dm644 ../src/ui/fonts/LICENSE.txt /app/share/licenses/web-eid/Roboto.txt
+      - install -Dm644 ../lib/libelectronic-id/LICENSE /app/share/licenses/libelectronic-id/LICENSE
+      - install -Dm644 ../lib/libelectronic-id/lib/libpcsc-cpp/LICENSE /app/share/licenses/libpcsc-cpp/LICENSE
+      - sed -n '1,/^#ifndef/{ /^#ifndef/!p; }' ../lib/libelectronic-id/src/magic_enum/magic_enum.hpp > /app/share/licenses/libelectronic-id/magic_enum.txt
+      - sed -n '1,/\*\//p' ../lib/libelectronic-id/src/electronic-ids/pkcs11/pkcs11.h > /app/share/licenses/libelectronic-id/pkcs11.txt
+    cleanup:
+      # Sandbox paths aren't usable by host browsers. Registration is external.
+      - /etc/chromium
+      - /etc/opt/chrome
+      - /lib/mozilla
+      - /share/chromium
+      - /share/google-chrome
+      - /share/web-eid

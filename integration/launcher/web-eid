@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usr/bin/flatpak run --command=web-eid eu.webeid.WebEid "$@"

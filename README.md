@@ -1,0 +1,69 @@
+# Open-EID Flatpak integration for Linux
+
+This unofficial project connects a **native Linux browser** to the Web eID
+native host packaged in a Flatpak. DigiDoc4 is a separate desktop app; installing
+it does not register a browser native host. Neither app replaces the host's
+smart-card service or the browser's Web eID extension.
+
+Start with the [user guide](docs/user-guide.md). For packaging and maintenance,
+see the [developer guide](docs/developer-guide.md), [architecture and security
+boundaries](docs/architecture.md), and [manual validation matrix](docs/manual-tests.md).
+On PikaOS 4, native Firefox and Firefox ESR reached the packaged host through
+the official extension. **Discovery only:** no card, PIN, authentication or
+signing was tested. The other OS/browser combinations are design targets, not
+verified configurations. See the [verification record](docs/verification.md).
+Use [RIA's ID software guidance](https://www.id.ee/en/) if you need official support.
+
+The project's packaging is [Apache-2.0 licensed](LICENSE); that licence does not
+relicense bundled or separately installed components.
+
+# Disclaimer of Warranty and Limitation of Liability
+
+## Unofficial community project
+
+This project is an independent, community-maintained packaging and integration project. It is not affiliated with, endorsed by, certified by, or officially supported by the Estonian Information System Authority (RIA), the Estonian Government, or the upstream Open-EID and Web eID projects.
+
+## Security-sensitive software
+
+This software interacts with electronic identity credentials, authentication systems, smart cards, cryptographic operations and legally significant digital signatures.
+
+The software has not undergone independent security certification or formal security auditing unless explicitly documented otherwise.
+
+No representation or warranty is made regarding its security, reliability, correctness, availability, regulatory compliance or suitability for any particular purpose.
+
+## Disclaimer of warranty
+
+The software, associated packages, installation scripts, integration components and documentation are provided on an "AS IS" and "AS AVAILABLE" basis, without warranties or conditions of any kind, whether express, implied or statutory, to the maximum extent permitted by applicable law.
+
+## Limitation of liability
+
+To the maximum extent permitted by applicable law, the authors, maintainers, contributors and distributors shall not be liable for any direct, indirect, incidental, special, consequential or other damages arising from the installation, use, misuse, malfunction, unavailability or inability to use this software.
+
+This includes, without limitation:
+
+- Identity theft or impersonation.
+- Unauthorised authentication or digital signing.
+- Compromise of electronic identity credentials.
+- Loss or disclosure of personal or confidential information.
+- Financial or commercial losses.
+- Invalid, failed or unintended digital signatures.
+- Security vulnerabilities and unauthorised system access.
+- Loss of access to electronic services.
+- System malfunction, data loss or business interruption.
+- Damage resulting from third-party software or dependencies.
+
+## User responsibility
+
+Users are responsible for evaluating the suitability of this software for their intended use, maintaining a secure operating environment, installing security updates and independently verifying security-sensitive operations.
+
+For officially supported or security-critical environments, users should consider the software distributions and configurations recommended by RIA.
+
+## Third-party components
+
+Upstream software and bundled dependencies remain subject to their respective licences and copyright notices.
+
+## Applicable law
+
+Nothing in this disclaimer excludes or restricts liability where such exclusion or restriction is prohibited by applicable law.
+
+This disclaimer supplements the warranty and liability provisions of the applicable open-source licence and does not modify or restrict the rights granted under that licence.

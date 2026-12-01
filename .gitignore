@@ -1,0 +1,8 @@
+# Local flatpak-builder state, OSTree repository and bundle output.
+/.flatpak-builder/
+/build-dir/
+/repo/
+/dist/
+/*.flatpak
+/*.flatpak.sha256
+__pycache__/

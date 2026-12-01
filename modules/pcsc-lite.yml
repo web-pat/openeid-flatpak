@@ -1,0 +1,24 @@
+name: pcsc-lite
+buildsystem: simple
+build-commands:
+  - meson setup _build --prefix=/app --libdir=lib -Dlibsystemd=false -Dlibudev=false -Dpolkit=false -Dusb=false -Dserial=false
+  - meson compile -C _build pcsclite pcsclite_real
+  # Install only the client libraries, build headers and pkg-config data.
+  # No reader drivers, spy, socket units or daemon in the sandbox.
+  - install -d /app/lib/pkgconfig /app/include/PCSC
+  - cp -P _build/libpcsclite.so _build/libpcsclite.so.1 _build/libpcsclite_real.so _build/libpcsclite_real.so.1 /app/lib/
+  - install -m644 src/PCSC/*.h _build/pcsclite.h /app/include/PCSC/
+  - install -m644 _build/meson-private/libpcsclite.pc /app/lib/pkgconfig/
+  - install -Dm644 COPYING /app/share/licenses/pcsc-lite/COPYING
+cleanup:
+  - /include
+  - /lib/pkgconfig
+sources:
+  - type: archive
+    url: https://github.com/LudovicRousseau/PCSC/archive/refs/tags/2.5.4.tar.gz
+    sha256: 86f5563806bd8d3992dd2d832e95f58c3eb7d6f78a9da7f12bbac304b1ec71d3
+    x-checker-data:
+      type: json
+      url: https://api.github.com/repos/LudovicRousseau/PCSC/releases/latest
+      version-query: .tag_name
+      url-query: '"https://github.com/LudovicRousseau/PCSC/archive/refs/tags/" + $version + ".tar.gz"'

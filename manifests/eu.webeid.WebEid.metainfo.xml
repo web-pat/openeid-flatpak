@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>eu.webeid.WebEid</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Web eID (Community Package)</name>
+  <summary>Use an electronic identity card through a native browser extension</summary>
+  <description>
+    <p>This unofficial package provides the native Web eID application that
+    displays card and PIN dialogs. It requires a working host smart-card
+    service. Browser use also requires the official Web eID extension and
+    separate native messaging registration.</p>
+  </description>
+  <launchable type="desktop-id">eu.webeid.WebEid.desktop</launchable>
+  <developer id="io.github.web-pat">
+    <name>OpenEID Flatpak contributors</name>
+  </developer>
+  <content_rating type="oars-1.1"/>
+  <url type="homepage">https://github.com/web-pat/openeid-flatpak</url>
+  <releases>
+    <release version="2.10.0" date="2026-08-19"/>
+  </releases>
+</component>
