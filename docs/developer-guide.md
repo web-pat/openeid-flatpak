@@ -12,10 +12,16 @@ not the browser, extension, card daemon or a second DigiDoc4.
 ## Local x86-64 build
 
 Use an ordinary Linux user account with `make`, Git, Python 3 (with
-PyYAML for tests), Flatpak and `flatpak-builder`. You do not need a RIA
-Ubuntu package repository or host Qt6 development packages. The native app
-is Web eID **2.10.0** (`eu.webeid.WebEid`); the compiler, Qt and build
-headers come from the SDK and the manifest's source modules.
+PyYAML for tests), Flatpak, `flatpak-builder` and `elfutils`. On Debian
+and Ubuntu, install `elfutils` on the host (`sudo apt install elfutils`):
+`flatpak-builder` uses `eu-strip` and `eu-elfcompress` during
+post-processing. If either command is reported missing after compilation,
+check that it is installed and on the host's `PATH`, then rerun `make build`.
+
+You do not need a RIA Ubuntu package repository or host Qt6 development
+packages. The native app is Web eID **2.10.0** (`eu.webeid.WebEid`); the
+compiler, Qt and build headers come from the SDK and the manifest's source
+modules.
 
 The Web eID release archive includes its libelectronic-id submodule sources.
 `modules/pcsc-lite.yml` builds the 2.5.4 client libraries only; the host

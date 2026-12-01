@@ -38,7 +38,13 @@ jobs:
       - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder python3-yaml
+          sudo apt-get install -y --no-install-recommends elfutils flatpak flatpak-builder python3-yaml
+          for tool in eu-strip eu-elfcompress; do
+            if ! command -v "$tool" >/dev/null; then
+              echo "::error::$tool is missing from PATH; install the host elfutils package"
+              exit 1
+            fi
+          done
           flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
       - name: Check runtime support and install dependencies
         env:
