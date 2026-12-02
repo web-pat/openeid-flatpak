@@ -8,11 +8,28 @@ smart-card service or the browser's Web eID extension.
 Start with the [user guide](docs/user-guide.md). For packaging and maintenance,
 see the [developer guide](docs/developer-guide.md), [architecture and security
 boundaries](docs/architecture.md), and [manual validation matrix](docs/manual-tests.md).
-On PikaOS 4, native Firefox and Firefox ESR reached the packaged host through
-the official extension. **Discovery only:** no card, PIN, authentication or
-signing was tested. The other OS/browser combinations are design targets, not
-verified configurations. See the [verification record](docs/verification.md).
-Use [RIA's ID software guidance](https://www.id.ee/en/) if you need official support.
+
+Most manual checks passed on Debian 13 with native Firefox ESR, but the
+full end-to-end checklist has not passed. The [manual validation matrix](docs/manual-tests.md)
+records which checks are still pending. PikaOS and Ubuntu are outside this
+project's test scope. Use RIA's official ID software installer on
+[Ubuntu releases supported by RIA](https://www.id.ee/en/id-software/id-software-computers/supported-operating-systems).
+The [verification record](docs/verification.md) retains
+the historical PikaOS 4 Firefox results for browser discovery only.
+
+### Host smart-card setup on Debian 13
+
+A fresh Debian 13 installation needed additional host PC/SC setup. Install
+the packages on the host and check whether the daemon is running:
+
+```sh
+sudo apt install libpcsclite1 pcscd pcsc-tools
+systemctl status pcscd.service
+```
+
+If `pcscd.service` is available but inactive, start it with
+`sudo systemctl start pcscd.service`. See the [user guide](docs/user-guide.md)
+for reader drivers and testing the reader on the host.
 
 The project's packaging is [Apache-2.0 licensed](LICENSE); that licence does not
 relicense bundled or separately installed components.
@@ -20,7 +37,7 @@ relicense bundled or separately installed components.
 ## Pre-release checklist
 
 - [x] Build verification tests passed
-- [ ] Test installation of Flatpak
+- [ ] Complete Flatpak installation validation across the remaining in-scope configurations
 - [ ] Open eID authentication, signing operational
 - [ ] Package published on Flathub
 

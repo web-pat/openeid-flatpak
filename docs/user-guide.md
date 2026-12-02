@@ -3,19 +3,28 @@
 Use your ordinary desktop account throughout. This integration is a local
 build, not an official release or a Web eID app available from Flathub.
 On Debian 13 x86-64, host packages for the user workflow include `flatpak`,
-`libflatpak0`, `libglib2.0-0t64`, `python3`, `make`, `pcscd`, `pcsc-tools`
-and, for a CCID reader, `libccid`. For the native Firefox target install
-`firefox-esr`; for Chromium use `chromium`. The installer reads bundle metadata
+`libflatpak0`, `libglib2.0-0t64`, `python3`, and `make`. For the native Firefox
+target install `firefox-esr`; for Chromium use `chromium`. The installer reads bundle metadata
 using Python's built-in `ctypes` with `libflatpak.so.0` and `libgio-2.0.so.0`.
 No Python GI bindings or host Qt installation is required.
 
 1. Configure Flathub for the chosen installation scope; see the [developer
    guide](developer-guide.md) for user setup and additional build-only tools.
-   Make sure your distribution's PC/SC service
-   (`pcscd`) and reader driver are installed. For a USB CCID reader this is
-   usually a CCID driver. The service may be socket-activated; an idle daemon
-   need not always be running.
-2. Verify the reader and card on the **host** before debugging any Flatpak.
+2. Set up PC/SC on the **host**. A fresh Debian 13 installation needed
+   these additional packages:
+
+   ```sh
+   sudo apt install libpcsclite1 pcscd pcsc-tools
+   systemctl status pcscd.service
+   ```
+
+   If `pcscd.service` is available but inactive, start it with
+   `sudo systemctl start pcscd.service`. The daemon may be socket-activated
+   and stop when idle; an active `pcscd.socket` can start it on demand.
+   Install the appropriate reader driver if it is missing (`libccid` for
+   most USB CCID readers on Debian).
+
+   Verify the reader and card on the host before debugging any Flatpak.
    If available, try `pcsc_scan` locally; stop with Ctrl-C when it detects the
    card. Do not copy its raw output to a public report.
 3. Use a native browser package and install the official Web eID extension
@@ -101,7 +110,7 @@ bundle explicitly, then rerun the integration installer and doctor. Passing
 
 | Symptom | First check |
 |---|---|
-| No reader or card anywhere | Check the physical connection, driver and host PC/SC socket (`systemctl status pcscd.socket` on systemd distributions). Try one reader/card tool at a time. |
+| No reader or card anywhere | Check the physical connection, reader driver, and host PC/SC service (`systemctl status pcscd.service` and, for socket activation, `systemctl status pcscd.socket`). Try one reader/card tool at a time. |
 | DigiDoc4 works but site cannot find Web eID | Confirm a native browser, correct user account and profile, enabled official extension, and per-browser native host registration. Fully quit and reopen the browser. |
 | Extension reports a missing native host | Run `make doctor`. Check registration points to an existing absolute executable path; a manifest for another browser or another user's home will not work. |
 | Host starts but no prompt/card appears | Check Flatpak installation, PC/SC permissions, card insertion and desktop display/session. Do not add host filesystem or all-device access. |

@@ -34,7 +34,8 @@ installer did not explicitly add either.
 
 ## Browser discovery
 
-On PikaOS 4, native Firefox 158.0.1 and Firefox ESR 153.5.0 both returned
+This is a historical PikaOS 4 smoke test, outside the current acceptance
+matrix. Native Firefox 158.0.1 and Firefox ESR 153.5.0 both returned
 `web-eid:status-success` using the official distribution's packaged Web eID
 extension 2.2.1 and native host 2.10.0+0. The test used fresh headless
 profiles, loopback-only networking and a private bus, with system registration
@@ -42,6 +43,7 @@ and the PC/SC socket hidden. As a negative control, ESR without the project's
 registration returned `ERR_WEBEID_NATIVE_UNAVAILABLE`.
 
 This verifies **discovery only**, not a card operation. Native Chrome and
-Chromium were unavailable. Reader/card recognition, PIN dialogs,
-authentication, signatures, encryption and decryption remain unverified.
-See the [manual matrix](manual-tests.md) for the remaining checks.
+Chromium were unavailable. The test did not cover reader/card recognition,
+PIN dialogs, authentication, signatures, encryption or decryption.
+See the [manual acceptance matrix](manual-tests.md) for the separate
+Debian 13 Firefox ESR results.
