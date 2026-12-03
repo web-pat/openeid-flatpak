@@ -39,7 +39,37 @@ relicense bundled or separately installed components.
 - [x] Build verification tests passed
 - [ ] Complete Flatpak installation validation across the remaining in-scope configurations
 - [ ] Open eID authentication, signing operational
-- [ ] Package published on Flathub
+
+### Public Flatpak distribution TODO
+
+Decision (2026-12-03): publish Web eID through a signed Flatpak OSTree
+repository on GitHub Pages, rather than submit the app to Flathub.
+This is the plan, not a live update channel; all work below is pending.
+
+- [ ] Protect release tags and restrict the publishing workflow to approved
+  tags. Reuse the existing build and app ref `app/eu.webeid.WebEid/x86_64/stable`.
+- [ ] Serve the repository at a stable HTTPS URL
+  (`https://web-pat.github.io/openeid-flatpak/repo/`). GPG-sign both OSTree
+  commits and the repository summary. Keep the private key in a protected
+  release-environment secret unavailable to pull-request jobs. Publish the
+  public key fingerprint and document secure backup, recovery, and rotation.
+- [ ] Publish a `.flatpakref` or `.flatpakrepo` with the repository URL and
+  public key, and document Flathub as the source for the required runtime.
+- [ ] Document and test how to switch an existing local-bundle installation
+  to the signed remote in the same scope (`--user` or `--system`), without
+  losing app data or browser native-host registration. Verify that subsequent
+  updates come from the new remote.
+- [ ] Keep host browser registration and host PC/SC setup and maintenance
+  separate from Flatpak install and update; document when host-side action is
+  needed.
+- [ ] Test a clean install from the signed remote and a `flatpak update` from
+  one signed release to a second. Smoke-test native browser integration after
+  both installation and update.
+- [ ] Define a bounded release history and test rollback to a retained signed
+  release. Measure the published site size and estimate monthly bandwidth
+  from measured install and update downloads before launch; monitor both
+  after launch against the [GitHub Pages limits](https://docs.github.com/en/pages/getting-started-with-github-pages/github-pages-limits):
+  a 1 GB maximum published site size and a 100 GB/month soft bandwidth limit.
 
 # Disclaimer of Warranty and Limitation of Liability
 
