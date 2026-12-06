@@ -17,6 +17,11 @@ project's test scope. Use RIA's official ID software installer on
 The [verification record](docs/verification.md) retains
 the historical PikaOS 4 Firefox results for browser discovery only.
 
+If the user installer rejects a group-writable `~/.local` (including `0775`
+with a user-private group), see
+[path permission troubleshooting](docs/user-guide.md#path-permission-errors).
+Do not use `sudo` to retry a user installation.
+
 ### Host smart-card setup on Debian 13
 
 A fresh Debian 13 installation needed additional host PC/SC setup. Install

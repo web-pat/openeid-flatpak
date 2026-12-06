@@ -45,6 +45,26 @@ for exact commands; check its actual run result before treating it as
 evidence. A checksum detects accidental changes but does not authenticate
 who built the bundle.
 
+## Host path safety
+
+Do not relax path checks for a user-private group based on a matching name,
+numeric UID/GID, or apparently empty membership. Those are not checks of
+the current kernel credentials of other processes. See the [security
+boundary](architecture.md#host-path-trust) for the ACL-based policy. The
+exception does not require NSS group lookups; it requires positive ACL
+evidence on an allowlisted filesystem in non-root user scope.
+Keep existing directory modes, ownership and ACLs unchanged; handling
+new directories safely under the caller's `umask` is a separate concern.
+
+Use `make test` for regression checks. Then follow the [pending path
+permission checks](manual-tests.md#pending-path-permission-validation):
+first use a disposable staging tree to exercise real script entry points
+without writing to a live browser configuration; separately run the full
+install, doctor, browser discovery and uninstall with a real desktop account
+and native browser on a disposable host or VM. `--dry-run`, a successful
+staged registration, and a passing doctor are not substitutes for browser
+discovery. Report them separately and leave any unrun checks pending.
+
 ## Updating
 
 1. Review upstream release notes, licences, source provenance and supported

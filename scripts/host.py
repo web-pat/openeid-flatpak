@@ -3,15 +3,18 @@
 import argparse
 import contextlib
 import ctypes
+import errno
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shlex
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -24,6 +27,13 @@ APP_REF = f"app/{APP}/x86_64/stable"
 DIGI_REF = f"app/{DIGI}/x86_64/stable"
 MANIFEST = "eu.webeid.json"
 LIMIT = 1024 * 1024
+DIR_PATH = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
+DIR_READ = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+ACL_FILESYSTEMS = {b"ext2", b"ext3", b"ext4", b"xfs", b"btrfs", b"tmpfs", b"f2fs"}
+PATH_ALTERNATIVES = ("choose trusted XDG data/state/config or explicit browser paths for user integration, "
+                     "or ask an administrator about --system")
+ACL_USER_OBJ, ACL_USER, ACL_GROUP_OBJ, ACL_GROUP, ACL_MASK, ACL_OTHER = (1, 2, 4, 8, 16, 32)
+ACL_UNDEFINED_ID = 0xffffffff
 
 
 def arguments(action):
@@ -120,144 +130,525 @@ class Layout:
             self.files[dest] = payload
 
 
-def sync_directory(path):
-    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+class PathPolicy:
+    def __init__(self, *, system=False, read_only=False):
+        # main() requires root for system writes. System read-only checks must
+        # require root-owned paths even when invoked by an ordinary user.
+        self.uid = 0 if system and read_only else os.geteuid()
+        self.acl_exception = not system and self.uid != 0
+
+
+@contextlib.contextmanager
+def readable_directory(fd):
+    # fgetxattr, flock and fsync cannot operate on Linux O_PATH descriptors.
+    opened = os.open(".", DIR_READ, dir_fd=fd)
     try:
-        os.fsync(fd)
+        yield opened
+    finally:
+        os.close(opened)
+
+
+def fd_mount_id(fd):
+    with open(f"/proc/self/fdinfo/{fd}", "rb") as info:
+        mount = re.search(rb"(?m)^mnt_id:[ \t]+([0-9]+)$", info.read(4096))
+    return mount[1] if mount else None
+
+
+def acl_filesystem(fd):
+    # Select by the descriptor's mount, not a second lookup of the pathname.
+    mount = fd_mount_id(fd)
+    if mount:
+        with open("/proc/self/mountinfo", "rb") as info:
+            for line in info:
+                if line.startswith(mount + b" "):
+                    return line.partition(b" - ")[2].split(b" ", 1)[0] in ACL_FILESYSTEMS
+    return False
+
+
+def parse_acl(data):
+    """Parse the Linux system.posix_acl_* xattr, including its canonical entry order."""
+    header = struct.Struct("<I")
+    entry = struct.Struct("<HHI")
+    if (len(data) < header.size or (len(data) - header.size) % entry.size
+            or header.unpack_from(data)[0] != 2):
+        raise ValueError("invalid POSIX ACL encoding")
+    acl = list(entry.iter_unpack(data[header.size:]))
+    previous = (0, 0)
+    has_mask = any(tag == ACL_MASK for tag, _, _ in acl)
+    for tag, perm, ident in acl:
+        named = tag in (ACL_USER, ACL_GROUP)
+        if (tag not in (ACL_USER_OBJ, ACL_USER, ACL_GROUP_OBJ, ACL_GROUP, ACL_MASK, ACL_OTHER)
+                or perm > 7 or (ident != ACL_UNDEFINED_ID) != named
+                or (tag, ident) <= previous or (named and not has_mask)):
+            raise ValueError("invalid POSIX ACL entry")
+        previous = (tag, ident)
+    if not {ACL_USER_OBJ, ACL_GROUP_OBJ, ACL_OTHER}.issubset(tag for tag, _, _ in acl):
+        raise ValueError("missing POSIX ACL object entries")
+    return acl
+
+
+def acl_object_perms(acl):
+    return {tag: perm for tag, perm, ident in acl if ident == ACL_UNDEFINED_ID}
+
+
+def acl_writer(acl, perms):
+    """Describe the first effective write grant to anyone other than the owner."""
+    if perms[ACL_OTHER] & 2:
+        return "other users"
+    mask = perms.get(ACL_MASK, 7)
+    for tag, perm, ident in acl:
+        if not perm & mask & 2:
+            continue
+        if tag == ACL_GROUP_OBJ:
+            return "the owning group"
+        if tag == ACL_GROUP:
+            return f"group {ident}"
+        # Numeric IDs in named entries are not proof of the same identity
+        # across mount views. Only the owner object gets the existing owner
+        # trust; do not extend it to any named user or group.
+        if tag == ACL_USER:
+            return f"user {ident}"
+    return None
+
+
+def access_acl_check(path, fd, s):
+    # The group mode bits may be a Linux POSIX ACL mask, not a grant to
+    # the owning group. Require positive ACL evidence on a known filesystem:
+    # NSS cannot establish who can hold a GID in live kernel credentials.
+    try:
+        if not acl_filesystem(fd):
+            raise ValueError("filesystem not verified for POSIX ACLs")
+        with readable_directory(fd) as opened:
+            try:
+                acl = parse_acl(os.getxattr(opened, "system.posix_acl_access"))
+            except OSError as err:
+                if err.errno == errno.ENODATA:
+                    raise ValueError("no extended POSIX access ACL") from err
+                raise
+        perms = acl_object_perms(acl)
+        mode = (perms[ACL_USER_OBJ] << 6) | (perms.get(ACL_MASK, perms[ACL_GROUP_OBJ]) << 3) | perms[ACL_OTHER]
+        if ACL_MASK not in perms or mode != (s.st_mode & 0o777):
+            raise ValueError("POSIX access ACL does not match the directory mode")
+    except (OSError, ValueError) as err:
+        raise ValueError(f"cannot verify group-writable directory: {path} ({err}); {PATH_ALTERNATIVES}") from err
+    if writer := acl_writer(acl, perms):
+        raise ValueError(f"unsafe group-writable directory: {path} (POSIX ACL grants write to {writer}); "
+                         f"{PATH_ALTERNATIVES}")
+
+
+def default_acl_check(path, fd, used_acl_exception):
+    try:
+        data = os.getxattr(fd, "system.posix_acl_default")
+    except OSError as err:
+        if err.errno == errno.ENODATA or (err.errno == errno.ENOTSUP and not used_acl_exception):
+            return None
+        raise ValueError(f"cannot verify default POSIX ACL: {path} ({err}); {PATH_ALTERNATIVES}") from err
+    try:
+        acl = parse_acl(data)
+    except ValueError as err:
+        raise ValueError(f"cannot verify default POSIX ACL: {path} ({err}); {PATH_ALTERNATIVES}") from err
+    perms = acl_object_perms(acl)
+    if writer := acl_writer(acl, perms):
+        raise ValueError(f"unsafe default POSIX ACL on {path} (grants write to {writer}); {PATH_ALTERNATIVES}")
+    return perms
+
+
+def directory_access(path, fd, final, policy):
+    s = os.fstat(fd)
+    # Retain the existing owner gate in this mount view. That doesn't establish
+    # identity equivalence with a different mount of the same inode.
+    if s.st_uid not in (0, policy.uid):
+        expected = f"0 or {policy.uid}" if policy.uid else "0"
+        raise ValueError(f"unsafe directory owner: {path} (UID {s.st_uid}, expected {expected}); "
+                         f"{PATH_ALTERNATIVES}")
+    if s.st_mode & 0o022:
+        if s.st_mode & stat.S_ISVTX:
+            if final:
+                raise ValueError(f"unsafe writable sticky directory as installation parent: {path}; "
+                                 f"{PATH_ALTERNATIVES}")
+            return True, False
+        if s.st_mode & 0o002:
+            raise ValueError(f"world-writable directory: {path}; {PATH_ALTERNATIVES}")
+        if not policy.acl_exception or s.st_uid != policy.uid:
+            raise ValueError(f"group-writable directory: {path} (ACL exception is only for user-owned "
+                             f"directories in non-root user scope); {PATH_ALTERNATIVES}")
+        access_acl_check(path, fd, s)
+        return False, True
+    return False, False
+
+
+def new_directory_mode(mode, path, default):
+    # The Linux kernel ignores umask when a default ACL supplies permissions.
+    # Carry the single-threaded installer's umask into the mkdir mode itself.
+    mask = os.umask(0o077)
+    os.umask(mask)
+    requested = mode & ~mask
+    owner = (requested >> 6) & 7
+    if default is not None:
+        owner &= default[ACL_USER_OBJ]
+    if owner != 7:
+        raise ValueError(f"cannot create usable directory: {path} (umask/default POSIX ACL would deny "
+                         f"owner read, write or search); {PATH_ALTERNATIVES}")
+    # A default ACL is copied unchanged to new subdirectories. With a single
+    # creation mode, this owner check covers all missing descendants as well.
+    return requested
+
+
+class DirectoryAnchor:
+    """Identity of the nearest checked directory that existed at preflight."""
+    def __init__(self, path, fd):
+        self.path = path
+        self.identity = os.fstat(fd)
+        try:
+            self.mount_id = fd_mount_id(fd)
+        except OSError as err:
+            raise ValueError(f"cannot verify planned directory mount: {path} ({err})") from err
+        if self.mount_id is None:
+            raise ValueError(f"cannot verify planned directory mount: {path}")
+
+    def check(self, path, fd):
+        if path == self.path:
+            current = DirectoryAnchor(path, fd)
+            if not os.path.samestat(self.identity, current.identity) or self.mount_id != current.mount_id:
+                raise ValueError(f"planned directory changed before mutation: {path}")
+
+
+@contextlib.contextmanager
+def directory_walk(directory, *, create=False, plan_create=False, mode=0o755, policy=None, anchor=None):
+    """Yield the destination fd (possibly missing) and its nearest checked path/fd."""
+    directory = absolute(directory)
+    if anchor is not None and not directory.is_relative_to(anchor.path):
+        raise ValueError(f"planned directory is not an ancestor of {directory}: {anchor.path}")
+    policy = policy or PathPolicy()
+    current = Path(directory.anchor)
+    fd = os.open(current, DIR_PATH)
+    try:
+        sticky, used_acl_exception = directory_access(current, fd, current == directory, policy)
+        if anchor is not None:
+            anchor.check(current, fd)
+        for name in directory.parts[1:]:
+            parent = current
+            current = parent / name
+            try:
+                child = os.open(name, DIR_PATH, dir_fd=fd)
+            except FileNotFoundError:
+                if anchor is not None and anchor.path.is_relative_to(current):
+                    raise ValueError(f"planned directory disappeared before mutation: {anchor.path}") from None
+                # Sticky protects an existing, separately checked trusted-owned
+                # child from rename/unlink by other writers. It cannot reserve
+                # a missing name, and a writable sticky leaf is never safe.
+                if sticky:
+                    raise ValueError(f"missing trusted child {current} below writable sticky directory "
+                                     f"{parent}; {PATH_ALTERNATIVES}") from None
+                if create or plan_create:
+                    with readable_directory(fd) as opened:
+                        default = default_acl_check(parent, opened, used_acl_exception)
+                        requested = new_directory_mode(mode, current, default)
+                        if create:
+                            verify_parent(parent, fd, policy, anchor=anchor)
+                            os.mkdir(name, requested, dir_fd=fd)
+                            os.fsync(opened)
+                            verify_parent(parent, fd, policy, anchor=anchor)
+                if not create:
+                    yield None, parent, fd
+                    return
+                child = os.open(name, DIR_PATH, dir_fd=fd)
+            except OSError as err:
+                if err.errno in (errno.ENOTDIR, errno.ELOOP):
+                    raise ValueError(f"unsafe directory: {current} (symlink or not a directory); "
+                                     f"{PATH_ALTERNATIVES}") from err
+                raise
+            os.close(fd)
+            fd = child
+            # Always check every component: an earlier private directory is
+            # not evidence that a later writable directory is safe.
+            sticky, used_acl_exception = directory_access(current, fd, current == directory, policy)
+            if anchor is not None:
+                anchor.check(current, fd)
+        yield fd, current, fd
     finally:
         os.close(fd)
 
 
-def check_dirs(directory, create=False, mode=0o755):
-    """Reject symlinks, non-directories and untrusted owners along the path."""
-    private = False
-    for d in [*reversed(directory.parents), directory]:
-        try:
-            s = d.lstat()
-        except FileNotFoundError:
-            if create:
-                d.mkdir(mode=mode)
-                sync_directory(d.parent)
-                private |= not (mode & 0o011)
-            continue
-        if not stat.S_ISDIR(s.st_mode) or s.st_uid not in (0, os.geteuid()):
-            raise ValueError(f"unsafe directory: {d}")
-        if not private and s.st_mode & 0o002 and not s.st_mode & stat.S_ISVTX:
-            raise ValueError(f"world-writable directory: {d}")
-        if not private and s.st_mode & 0o020 and not s.st_mode & stat.S_ISVTX:
-            raise ValueError(f"group-writable directory: {d}; use a private installation path")
-        private |= not (s.st_mode & 0o011)
+@contextlib.contextmanager
+def directory_fd(directory, **options):
+    with directory_walk(directory, **options) as (fd, _, _):
+        yield fd
+
+
+def check_dirs(directory, create=False, mode=0o755, *, policy=None):
+    with directory_fd(directory, create=create, mode=mode, policy=policy):
+        pass
+
+
+def sync_at(fd):
+    with readable_directory(fd) as opened:
+        os.fsync(opened)
+
+
+def verify_parent(path, fd, policy, *, anchor=None):
+    """Detect a moved or rebound parent without mutating the new pathname."""
+    walk = directory_fd(path, policy=policy) if anchor is None else directory_fd(path, policy=policy, anchor=anchor)
+    try:
+        with walk as current:
+            if current is not None and os.path.samestat(os.fstat(current), os.fstat(fd)):
+                # When procfs provides mount IDs, detect even a rebound view
+                # of the same inode. On mode-only paths allow chroots without
+                # procfs; the device/inode check still prevents unrelated I/O.
+                try:
+                    same_mount = fd_mount_id(current) == fd_mount_id(fd)
+                except OSError:
+                    same_mount = True
+                if same_mount:
+                    return
+    except (OSError, ValueError) as err:
+        raise ValueError(f"registered directory changed during operation: {path} ({err})") from err
+    raise ValueError(f"registered directory changed during operation: {path}")
+
+
+def check_publication(directory, fd):
+    with readable_directory(fd) as opened:
+        default_acl_check(directory, opened, bool(os.fstat(fd).st_mode & 0o022))
 
 
 def fingerprint(data, mode):
     return [hashlib.sha256(data).hexdigest(), stat.S_IMODE(mode)]
 
 
-def inspect(p, owner=None):
-    """Never adopt symlinks, devices, foreign uid files or oversized inputs."""
-    check_dirs(p.parent)
+def read_at(p, parent_fd, owner):
+    """Read and identify the same bounded regular file, without following a symlink."""
+    def validate(s):
+        if stat.S_ISLNK(s.st_mode):
+            raise ValueError(f"unsafe file: {p} is a symlink; expected a regular file")
+        if not stat.S_ISREG(s.st_mode):
+            raise ValueError(f"unsafe file: {p} is not a regular file")
+        if s.st_uid != owner:
+            raise ValueError(f"unsafe file owner: {p} (UID {s.st_uid}, expected {owner}); review it manually")
+        if s.st_mode & 0o022:
+            # The group mode bit is the ceiling for named POSIX ACL writers.
+            # Unlike directories we do not make a mask-only exception for files.
+            writable = "world-writable" if s.st_mode & 0o002 else "group-writable"
+            raise ValueError(f"{writable} file: {p} (mode {stat.S_IMODE(s.st_mode):04o}); "
+                             "review it manually before retrying; it will not be used, backed up, or restored")
+        if s.st_size > LIMIT:
+            raise ValueError(f"oversized file: {p}")
+
+    if parent_fd is None:
+        return None
     try:
-        s = p.lstat()
+        entry = os.stat(p.name, dir_fd=parent_fd, follow_symlinks=False)
     except FileNotFoundError:
         return None
-    if not stat.S_ISREG(s.st_mode) or s.st_uid != (os.geteuid() if owner is None else owner) or s.st_size > LIMIT:
-        raise ValueError(f"unsafe or foreign file: {p}")
-    return fingerprint(p.read_bytes(), s.st_mode)
+    # Avoid opening devices and FIFOs. A checked parent excludes untrusted
+    # writers to its directory entries; still validate the opened inode.
+    validate(entry)
+    fd = os.open(p.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+    with os.fdopen(fd, "rb") as src:
+        s = os.fstat(fd)
+        validate(s)
+        if not os.path.samestat(entry, s):
+            raise ValueError(f"file changed while opening: {p}")
+        data = src.read(LIMIT + 1)
+        after = os.fstat(fd)
+        if len(data) > LIMIT:
+            raise ValueError(f"oversized file: {p}")
+        validate(after)
+        if (s.st_ctime_ns, s.st_mtime_ns, s.st_size) != (after.st_ctime_ns, after.st_mtime_ns, after.st_size):
+            raise ValueError(f"file changed while reading: {p}")
+        return data, s
 
 
-def publish(p, data, mode, old):
-    check_dirs(p.parent, create=True)
-    with tempfile.NamedTemporaryFile(dir=p.parent, prefix=".openeid-", delete=False) as out:
-        tmp = Path(out.name)
+def file_snapshot(entry):
+    return (fingerprint(entry[0], entry[1].st_mode), entry[1]) if entry is not None else None
+
+
+def file_at(p, fd, owner):
+    return file_snapshot(read_at(p, fd, owner))
+
+
+def digest(file):
+    return file[0] if file is not None else None
+
+
+def same_file(left, right):
+    return left is not None and right is not None and os.path.samestat(left[1], right[1])
+
+
+def same_snapshot(left, right):
+    return (left is None and right is None) or (same_file(left, right) and digest(left) == digest(right))
+
+
+def inspect(p, *, policy):
+    with directory_fd(p.parent, policy=policy) as fd:
+        return digest(file_at(p, fd, policy.uid))
+
+
+def entry_is(p, fd, expected):
+    try:
+        entry = os.stat(p.name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return expected is None
+    return expected is not None and os.path.samestat(entry, expected)
+
+
+def require_entry(p, fd, expected):
+    if not entry_is(p, fd, expected):
+        raise ValueError(f"file entry changed during operation: {p}")
+
+
+def link_at(source, dest, fd, identity):
+    require_entry(source, fd, identity)
+    # Linking a new name never overwrites an existing entry.
+    os.link(source.name, dest.name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+    require_entry(dest, fd, identity)
+
+
+def replace_at(source, dest, fd, identity, old):
+    require_entry(source, fd, identity)
+    require_entry(dest, fd, old)
+    os.replace(source.name, dest.name, src_dir_fd=fd, dst_dir_fd=fd)
+    require_entry(dest, fd, identity)
+
+
+def unlink_at(p, fd, identity):
+    require_entry(p, fd, identity)
+    os.unlink(p.name, dir_fd=fd)
+
+
+def publish(p, data, mode, old, *, fd, policy, anchor=None):
+    verify_parent(p.parent, fd, policy, anchor=anchor)
+    check_publication(p.parent, fd)
+    while True:
+        tmp = p.with_name(".openeid-" + secrets.token_hex(16))
+        try:
+            out_fd = os.open(tmp.name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                             0o600, dir_fd=fd)
+            break
+        except FileExistsError:
+            continue
+    with os.fdopen(out_fd, "wb") as out:
+        identity = os.fstat(out_fd)
         try:
             out.write(data)
             out.flush()
-            os.fchmod(out.fileno(), mode)
-            os.fsync(out.fileno())
-            if inspect(p) != old:
+            os.fchmod(out_fd, mode)
+            os.fsync(out_fd)
+            identity = os.fstat(out_fd)
+            if identity.st_uid != policy.uid or stat.S_IMODE(identity.st_mode) != mode:
+                raise ValueError(f"could not establish required file ownership or mode: {p}")
+            if not same_snapshot(file_at(p, fd, policy.uid), old):
                 raise ValueError(f"destination changed during installation: {p}")
+            verify_parent(p.parent, fd, policy, anchor=anchor)
             if old is None:
-                os.link(tmp, p)  # O_EXCL semantics for new registrations
+                link_at(tmp, p, fd, identity)
             else:
-                os.replace(tmp, p)
+                replace_at(tmp, p, fd, identity, old[1])
         finally:
-            tmp.unlink(missing_ok=True)
-        sync_directory(p.parent)
+            if entry_is(tmp, fd, identity):
+                os.unlink(tmp.name, dir_fd=fd)
+            sync_at(fd)
+    verify_parent(p.parent, fd, policy, anchor=anchor)
+    return fingerprint(data, mode), identity
 
 
 class Inventory:
-    def __init__(self, layout):
+    def __init__(self, layout, policy, fd):
+        self.policy = policy
+        self.fd = fd
         self.path = layout.state / "inventory.json"
-        self.old = inspect(self.path)
-        if self.old and self.old[1] != 0o600:
+        if fd is not None:
+            verify_parent(self.path.parent, fd, policy)
+        entry = read_at(self.path, fd, policy.uid)
+        self.old = file_snapshot(entry)
+        if self.old and digest(self.old)[1] != 0o600:
             raise ValueError(f"unsafe inventory permissions: {self.path}")
-        self.data = json.loads(self.path.read_bytes()) if self.old else {"version": 1, "files": {}, "apps": []}
+        self.data = json.loads(entry[0]) if entry is not None else {"version": 1, "files": {}, "apps": []}
         if self.data["version"] != 1:
             raise ValueError("unrecognized inventory version")
         self.files = self.data["files"]
         self.apps = self.data["apps"]
 
+    def preflight_save(self):
+        if self.fd is not None:
+            verify_parent(self.path.parent, self.fd, self.policy)
+            check_publication(self.path.parent, self.fd)
+
     def save(self):
         data = (json.dumps(self.data, indent=2, sort_keys=True) + "\n").encode()
-        publish(self.path, data, 0o600, self.old)
-        self.old = fingerprint(data, 0o600)
+        self.old = publish(self.path, data, 0o600, self.old, fd=self.fd, policy=self.policy)
+
+    def remove(self):
+        verify_parent(self.path.parent, self.fd, self.policy)
+        if not same_snapshot(file_at(self.path, self.fd, self.policy.uid), self.old):
+            raise ValueError(f"inventory changed during uninstall: {self.path}")
+        unlink_at(self.path, self.fd, self.old[1])
+        sync_at(self.fd)
+        verify_parent(self.path.parent, self.fd, self.policy)
 
 
 @contextlib.contextmanager
-def locked(directory, write, system=False):
-    if system:
+def locked(directory, write, system=False, *, plan_create=False, policy=None):
+    policy = policy or PathPolicy(system=system, read_only=not write)
+    if system and write:
         # If an administrator is bootstrapping a fresh root, only our own leaf
         # inventory directory should be private, never its /var/lib ancestor.
-        check_dirs(directory.parent, create=write, mode=0o755)
-    check_dirs(directory, create=write, mode=0o700)
-    if not directory.exists():
-        yield
-        return
-    s = directory.stat()
-    if s.st_uid != os.geteuid() or s.st_mode & 0o077:
-        raise ValueError(f"expected private inventory directory (0700): {directory}")
-    fd = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
-        yield
-    finally:
-        os.close(fd)
+        check_dirs(directory.parent, create=True, mode=0o755, policy=policy)
+    with directory_fd(directory, create=write, plan_create=plan_create, mode=0o700, policy=policy) as fd:
+        if fd is None:
+            yield None
+            return
+        s = os.fstat(fd)
+        if s.st_uid != policy.uid or s.st_mode & 0o077:
+            raise ValueError(f"expected private inventory directory (0700): {directory}")
+        with readable_directory(fd) as opened:
+            fcntl.flock(opened, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
+            yield fd
 
 
 def backup(p):
     return p.with_name(p.name + ".openeid-flatpak-backup")
 
 
+def needs_publish(old, saved, original, target):
+    # Even when the contents already match, break any backup hard link.
+    return digest(old) != target or (original is not None and (saved is None or same_file(old, saved)))
+
+
 def plan_files(a, layout, inv):
     todo = []
-    owner = 0 if a.system else os.geteuid()
     for p, (data, mode) in layout.files.items():
-        current = inspect(p, owner)
-        record = inv.files.get(str(p))
-        target = fingerprint(data, mode)
-        if record:
-            phase = record.get("pending")
-            if phase not in (None, "install"):
-                raise ValueError(f"uninstall interrupted; rerun uninstall before installing: {p}")
-            if record["original"]:
-                saved = inspect(backup(p), owner)
-                if saved != record["original"] and not (
-                        saved is None and phase == "install" and record.get("first_backup")
-                        and current == record["original"]):
-                    raise ValueError(f"backup missing or changed: {backup(p)}")
-            if current == target == record["installed"] and phase is None:
-                print("unchanged:", p)
-                continue
-            if current is not None and current != record["installed"]:
-                if phase != "install" or current != record["previous"]:
-                    raise ValueError(f"modified project file (not replacing): {p}")
-        elif current is not None:
-            print("conflicting registration or launcher:", p, file=sys.stderr)
-            if not a.replace or p == layout.launcher:
-                raise ValueError("not overwriting; inspect registration and use --replace to back it up")
-            if inspect(backup(p), owner) is not None:
-                raise ValueError(f"backup already exists: {backup(p)}")
-        todo.append((p, current, record, target))
+        with directory_walk(p.parent, plan_create=True, policy=inv.policy) as (fd, nearest, nearest_fd):
+            old = file_at(p, fd, inv.policy.uid)
+            current = digest(old)
+            record = inv.files.get(str(p))
+            target = fingerprint(data, mode)
+            original = record["original"] if record else current
+            saved = None
+            if record:
+                phase = record.get("pending")
+                if phase not in (None, "install"):
+                    raise ValueError(f"uninstall interrupted; rerun uninstall before installing: {p}")
+                if original:
+                    saved = file_at(backup(p), fd, inv.policy.uid)
+                    if digest(saved) != original and not (
+                            saved is None and phase == "install" and record.get("first_backup")
+                            and current == original):
+                        raise ValueError(f"backup missing or changed: {backup(p)}")
+                if current == target == record["installed"] and phase is None:
+                    print("unchanged:", p)
+                    continue
+                if current is not None and current != record["installed"]:
+                    if phase != "install" or current != record["previous"]:
+                        raise ValueError(f"modified project file (not replacing): {p}")
+            elif current is not None:
+                print("conflicting registration or launcher:", p, file=sys.stderr)
+                if not a.replace or p == layout.launcher:
+                    raise ValueError("not overwriting; inspect registration and use --replace to back it up")
+                if file_at(backup(p), fd, inv.policy.uid) is not None:
+                    raise ValueError(f"backup already exists: {backup(p)}")
+            if fd is not None and needs_publish(old, saved, original, target):
+                check_publication(p.parent, fd)
+            todo.append((p, old, original, target, saved, DirectoryAnchor(nearest, nearest_fd)))
     return todo
 
 
@@ -377,6 +768,8 @@ def install_apps(a, inv):
         raise ValueError(f"{APP} not installed; supply --bundle /absolute/path/web-eid.flatpak")
     if a.bundle and not a.bundle.is_file():
         raise ValueError(f"local bundle not found: {a.bundle}")
+    if any(ref != RUNTIME for ref in missing):
+        inv.preflight_save()
     for ref in missing:
         if ref == RUNTIME:
             print(f"required runtime missing: {ref}; installing from configured flathub")
@@ -406,29 +799,48 @@ def detection():
 def install(a, layout, inv):
     detection()
     todo = plan_files(a, layout, inv)
+    if todo:
+        inv.preflight_save()
     if not a.integration_only:
         install_apps(a, inv)
-    for p, old, record, target in todo:
+    if not a.dry_run:
+        # Check all recorded anchors after Flatpak, before the first registration
+        # write. Each operation then rechecks its anchor on the checked walk.
+        for *_, anchor in todo:
+            with directory_fd(anchor.path, policy=inv.policy, anchor=anchor):
+                pass
+    for p, old, original, target, saved, anchor in todo:
         print("register:", p)
         if a.dry_run:
             continue
-        original = record["original"] if record else old
-        needs_backup = original is not None and inspect(backup(p)) is None
-        # Journal *both* recognizable outcomes before linking or replacing anything.
-        rec = {"installed": target, "original": original, "previous": old,
-               "pending": "install", "first_backup": needs_backup}
-        inv.files[str(p)] = rec
-        inv.save()
-        if needs_backup:
-            if old != original or inspect(p) != original:
+        # A previously missing directory may have been created by an earlier
+        # output. Bind it only through the original verified anchor, and run
+        # the ordinary safety and file-snapshot checks on every new component.
+        with directory_fd(p.parent, create=anchor.path != p.parent, policy=inv.policy, anchor=anchor) as fd:
+            if (not same_snapshot(file_at(p, fd, inv.policy.uid), old)
+                    or (original and not same_snapshot(file_at(backup(p), fd, inv.policy.uid), saved))):
+                raise ValueError(f"registration or backup changed during installation: {p}")
+            needs_backup = original is not None and saved is None
+            publishing = needs_publish(old, saved, original, target)
+            if publishing:
+                check_publication(p.parent, fd)
+            # Journal *both* recognizable outcomes before linking or replacing anything.
+            if needs_backup and digest(old) != original:
                 raise ValueError(f"cannot back up changed registration: {p}")
-            os.link(p, backup(p), follow_symlinks=False)
-            sync_directory(p.parent)
-            print("backup:", backup(p))
-        if target != old or (original and old and os.path.samefile(p, backup(p))):
-            publish(p, *layout.files[p], old)
-        inv.files[str(p)] = {"installed": target, "original": original}
-        inv.save()
+            inv.files[str(p)] = {"installed": target, "original": original, "previous": digest(old),
+                                 "pending": "install", "first_backup": needs_backup}
+            inv.save()
+            verify_parent(p.parent, fd, inv.policy, anchor=anchor)
+            if needs_backup:
+                link_at(p, backup(p), fd, old[1])
+                sync_at(fd)
+                verify_parent(p.parent, fd, inv.policy, anchor=anchor)
+                print("backup:", backup(p))
+            if publishing:
+                publish(p, *layout.files[p], old, fd=fd, policy=inv.policy, anchor=anchor)
+            inv.files[str(p)] = {"installed": target, "original": original}
+            inv.save()
+            verify_parent(p.parent, fd, inv.policy, anchor=anchor)
 
 
 def uninstall(a, layout, inv):
@@ -436,59 +848,78 @@ def uninstall(a, layout, inv):
     todo = []
     for name, rec in inv.files.items():
         p = absolute(Path(name))
-        old = inspect(p)
-        original = rec["original"]
-        phase = rec.get("pending")
-        allowed = [None, rec["installed"]]
-        if phase in ("install", "restore"):
-            allowed.append(rec["previous"])
-        if phase in ("restore", "restored"):
-            allowed.append(original)
-        if old not in allowed or (phase == "restored" and old != original):
-            raise ValueError(f"modified file; preserving installation: {p}")
-        saved = inspect(backup(p)) if original else None
-        if original and saved != original:
-            # A crash can precede the very first backup link or follow final cleanup.
-            if not (saved is None and old == original
-                    and (rec.get("first_backup") or phase == "restored")):
-                raise ValueError(f"backup missing or changed; preserving installation: {backup(p)}")
-        stage = p.with_name(p.name + ".openeid-flatpak-restore")
-        if original and inspect(stage) is not None:
-            if phase != "restore" or saved is None or not os.path.samefile(stage, backup(p)):
+        with directory_walk(p.parent, policy=inv.policy) as (fd, nearest, nearest_fd):
+            old = file_at(p, fd, inv.policy.uid)
+            current = digest(old)
+            original = rec["original"]
+            phase = rec.get("pending")
+            allowed = [None, rec["installed"]]
+            if phase in ("install", "restore"):
+                allowed.append(rec["previous"])
+            if phase in ("restore", "restored"):
+                allowed.append(original)
+            if current not in allowed or (phase == "restored" and current != original):
+                raise ValueError(f"modified file; preserving installation: {p}")
+            saved = file_at(backup(p), fd, inv.policy.uid) if original else None
+            if original and digest(saved) != original:
+                # A crash can precede the very first backup link or follow final cleanup.
+                if not (saved is None and current == original
+                        and (rec.get("first_backup") or phase == "restored")):
+                    raise ValueError(f"backup missing or changed; preserving installation: {backup(p)}")
+            stage = p.with_name(p.name + ".openeid-flatpak-restore")
+            staged = file_at(stage, fd, inv.policy.uid) if original else None
+            if staged and (phase != "restore" or not same_file(staged, saved)):
                 raise ValueError(f"unrecognized restore staging file: {stage}")
-        todo.append((p, old, rec, saved, stage))
-    for p, old, rec, saved, stage in todo:
+            todo.append((p, old, rec, saved, stage, staged, DirectoryAnchor(nearest, nearest_fd)))
+    if todo or (a.remove_apps and inv.apps):
+        inv.preflight_save()
+    for p, old, rec, saved, stage, staged, anchor in todo:
         original = rec["original"]
         print("restore:" if original else "remove:", p)
         if a.dry_run:
             continue
-        if inspect(p) != old:
-            raise ValueError(f"destination changed during uninstall: {p}")
-        if rec.get("pending") != "restored":
-            rec.update(pending="restore", previous=old)
-            inv.save()
+        with directory_fd(p.parent, policy=inv.policy, anchor=anchor) as fd:
+            if fd is not None and anchor.path != p.parent:
+                raise ValueError(f"registered directory changed during uninstall: {p.parent}")
+            if (not same_snapshot(file_at(p, fd, inv.policy.uid), old)
+                    or (original and (not same_snapshot(file_at(backup(p), fd, inv.policy.uid), saved)
+                                      or not same_snapshot(file_at(stage, fd, inv.policy.uid), staged)))):
+                raise ValueError(f"destination, backup or staging file changed during uninstall: {p}")
+            if rec.get("pending") != "restored":
+                rec.update(pending="restore", previous=digest(old))
+                inv.save()
+                if fd is not None:
+                    verify_parent(p.parent, fd, inv.policy, anchor=anchor)
+                if saved:
+                    # Preserve the original inode (including its xattrs and
+                    # permissions) at backup(p) until restoration is committed.
+                    if old is None:
+                        link_at(backup(p), p, fd, saved[1])
+                    elif not same_file(saved, old):
+                        if staged is None:
+                            link_at(backup(p), stage, fd, saved[1])
+                        replace_at(stage, p, fd, saved[1], old[1])
+                    if (old is None or same_file(saved, old)) and staged:
+                        unlink_at(stage, fd, staged[1])
+                elif original is None and old is not None:
+                    unlink_at(p, fd, old[1])
+                if fd is not None:
+                    sync_at(fd)
+                    verify_parent(p.parent, fd, inv.policy, anchor=anchor)
+                rec["pending"] = "restored"
+                inv.save()
             if saved:
-                # The original inode (including xattrs and permissions) remains
-                # linked at backup(p) until the restoration has been committed.
-                if old is None:
-                    os.link(backup(p), p)
-                elif not os.path.samefile(backup(p), p):
-                    if not stage.exists():
-                        os.link(backup(p), stage)
-                    os.replace(stage, p)
-            elif original is None and old is not None:
-                p.unlink()
-            if p.parent.exists():
-                sync_directory(p.parent)
-            rec["pending"] = "restored"
+                if (not same_snapshot(file_at(p, fd, inv.policy.uid), saved)
+                        or not same_snapshot(file_at(backup(p), fd, inv.policy.uid), saved)):
+                    raise ValueError(f"restore changed; retaining backup: {backup(p)}")
+                verify_parent(p.parent, fd, inv.policy, anchor=anchor)
+                unlink_at(backup(p), fd, saved[1])
+                sync_at(fd)
+                verify_parent(p.parent, fd, inv.policy, anchor=anchor)
+            del inv.files[str(p)]
             inv.save()
-        if saved:
-            if inspect(p) != original or not os.path.samefile(p, backup(p)):
-                raise ValueError(f"restore changed; retaining backup: {backup(p)}")
-            backup(p).unlink()
-            sync_directory(p.parent)
-        del inv.files[str(p)]
-        inv.save()
+            if fd is not None:
+                verify_parent(p.parent, fd, inv.policy, anchor=anchor)
     if a.remove_apps and inv.apps:
         binary = flatpak(a)
         scope = "--system" if a.system else "--user"
@@ -504,18 +935,19 @@ def uninstall(a, layout, inv):
     if inv.apps and not a.remove_apps:
         print("retaining installed apps and their inventory (use --remove-apps for removal)")
     if not inv.apps and not inv.files and inv.old and not a.dry_run:
-        inv.path.unlink()
-        sync_directory(inv.path.parent)
+        inv.remove()
 
 
 def doctor(a, layout):
     detection()
     errors = []
+    policy = PathPolicy(system=a.system, read_only=True)
     for p, (data, mode) in layout.files.items():
         try:
-            good = inspect(p, owner=0 if a.system else None) == fingerprint(data, mode)
-        except (OSError, ValueError):
-            good = False
+            good = inspect(p, policy=policy) == fingerprint(data, mode)
+        except (OSError, ValueError) as err:
+            errors.append(f"cannot verify host file {p}: {err}")
+            continue
         if not good:
             errors.append(f"missing or incorrect host file: {p}")
     try:
@@ -562,9 +994,11 @@ def main():
     layout = Layout(a)
     if action == "doctor":
         return doctor(a, layout)
+    policy = PathPolicy(system=a.system, read_only=a.dry_run)
     write = not a.dry_run and (action == "install" or layout.state.exists())
-    with verified_input(a), locked(layout.state, write, a.system):
-        inv = Inventory(layout)
+    with verified_input(a), locked(layout.state, write, a.system,
+                                   plan_create=action == "install", policy=policy) as inventory_fd:
+        inv = Inventory(layout, policy, inventory_fd)
         if action == "install":
             install(a, layout, inv)
         else:

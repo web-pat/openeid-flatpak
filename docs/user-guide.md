@@ -75,18 +75,75 @@ of these host manifest directories, not inside a browser profile:
 Chrome-family defaults honor `CHROME_CONFIG_HOME` then `XDG_CONFIG_HOME`.
 For nonstandard browser installations pass `--firefox-dir`, `--chrome-dir`,
 `--chromium-dir` or repeatable `--extra-chromium-dir` with absolute **host
-manifest directories** to install and doctor. Alternatively pass
-`--chrome-user-data-dir` or `--chromium-user-data-dir` for a custom browser
-user-data root; the script appends `NativeMessagingHosts`. A different Chromium-family
-browser is not thereby tested. Inspect conflicts first: `--replace` opts in
-to backing up conflicting regular registrations beside the originals, not
-replacing a foreign launcher. Preserve the inventory and backups.
+manifest directories** to install and doctor. These options tell the
+scripts where to look and write; they do not configure the browser. Native
+Firefox/ESR looks under its `$HOME/.mozilla`; a different Firefox profile
+does not move the native-messaging directory. For Chromium, you can use
+`--chromium-user-data-dir /absolute/path` with install and doctor if you
+also run the browser with the matching `--user-data-dir=/absolute/path`.
+The installer appends `NativeMessagingHosts`; Chrome has the corresponding
+`--chrome-user-data-dir` option. Fully quit the browser before changing how
+you start it, and verify that the native build uses the expected directory.
+A different Chromium-family browser is not thereby tested.
+
+Inspect conflicts first: `--replace` opts in to backing up conflicting
+regular registrations beside the originals, not replacing a foreign
+launcher. An existing conflict or backup with group or other write bits
+set is rejected, even if its parent is safe. Preserve the inventory and
+backups.
 
 Administrators may inspect `./scripts/install.sh --system --dry-run --bundle dist/eu.webeid.WebEid.flatpak`
-for shared paths; system writes require
-explicit root action with a checkout and bundle unprivileged users cannot change.
-Do not mix user and system registrations or run the
-default user workflow with `sudo`.
+for shared paths. Choose `--system` deliberately for a shared installation;
+writes require explicit root action and trusted destination paths, checkout
+and bundle that unprivileged users cannot change. A browser may still prefer
+an insecure per-user registration over the shared one, so `--system` is not
+a bypass for unsafe user paths. Do not mix registrations or run the default
+user workflow with `sudo`.
+
+### Path permission errors
+
+The browser executes the registered launcher on the host. A private target
+directory does not help if an unsafe ancestor lets someone replace it. A
+plain `0775` directory such as `~/.local` is rejected even if its group
+has the same name as your user and looks private: an account lookup cannot
+prove that no other process holds that group ID. Trust also depends on
+ownership, the other path components, and any access ACL.
+
+Start with the exact path reported by the installer. Tools such as
+`namei -l /absolute/path` and, if available, `getfacl -p /absolute/path`
+can help inspect the path and its ancestors. The installer does not change
+permissions or ownership on existing directories. If you own the affected
+directory and know it is not meant to be shared, you can choose to remove
+group write from **that directory only** after checking its ACL. Otherwise
+ask the administrator or use a separate trusted path. Do not recursively
+change permissions or ownership in your home directory.
+
+Trusted-owned `0755` or `0700` directories are suitable when the entire
+path is safe (the inventory directory must still be private). For example,
+`group::r-x` with `mask::rwx` can display as `0775` even though the owning
+group cannot write. This example can pass only if you own the directory
+and run in non-root user scope, the mount is ext2/ext3/ext4, XFS, Btrfs,
+tmpfs or F2FS, and the rest of the access ACL grants no effective write
+to others or to any named user or group. A named write grant is not
+accepted even if the entry's numeric UID matches yours or is `0`. The
+exception does not apply to root-owned directories, system scope, or
+network or unrecognized filesystems.
+
+A default ACL controls what newly created entries inherit. When planning
+an install, including a dry run, and before creating entries, the installer
+rejects default ACLs on the relevant parent directories that grant
+effective write access to the owning group, any named user or group, or
+others. It does not reject a default ACL just because one exists.
+
+If `~/.local` is unsuitable, you can set absolute `XDG_DATA_HOME` and
+`XDG_STATE_HOME` under a separate safe path. For **host registration** these
+move the launcher and inventory, respectively, not the browser manifests.
+Use the same values for install, doctor and uninstall; changing them does
+not move an existing installation or inventory. Flatpak itself can also
+use `XDG_DATA_HOME` for its user installation, so verify that the browser's
+launcher can see the same Flatpak deployment, not just that doctor finds it
+in your terminal. If a browser manifest path is unsafe, a script override
+only helps when the native browser actually searches the alternate path.
 
 ## Removal and updates
 
@@ -113,6 +170,7 @@ bundle explicitly, then rerun the integration installer and doctor. Passing
 | No reader or card anywhere | Check the physical connection, reader driver, and host PC/SC service (`systemctl status pcscd.service` and, for socket activation, `systemctl status pcscd.socket`). Try one reader/card tool at a time. |
 | DigiDoc4 works but site cannot find Web eID | Confirm a native browser, correct user account and profile, enabled official extension, and per-browser native host registration. Fully quit and reopen the browser. |
 | Extension reports a missing native host | Run `make doctor`. Check registration points to an existing absolute executable path; a manifest for another browser or another user's home will not work. |
+| Installer rejects a directory under your home | Inspect the reported component and its ancestors; see [path permission errors](#path-permission-errors). Changing your shell's `umask` does not repair directories that already exist. |
 | Host starts but no prompt/card appears | Check Flatpak installation, PC/SC permissions, card insertion and desktop display/session. Do not add host filesystem or all-device access. |
 | Sign or authenticate fails after a prompt | Cancel, verify site origin, card validity and correct PIN type. Do not retry a possibly incorrect PIN; check with the issuer. A certificate or relying-party error is not necessarily a transport error. |
 | Suspicious or conflicting registration | Stop. Inspect ownership, back up your own configuration and identify other native Web eID installations before changing anything. Do not overwrite or delete their files. |

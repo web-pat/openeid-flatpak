@@ -45,6 +45,65 @@ requested. Browser network traffic is outside the native-host sandbox.
   dumps or signed documents in bug reports. The sandbox is not a security
   audit and cannot protect against a compromised host or browser.
 
+## Host path trust
+
+The host tools check the full directory chains for the launcher, browser
+registrations and private state. They reject symlinks, untrusted owners
+and ancestors that let untrusted users change or replace relevant entries.
+A safe leaf cannot make a replaceable ancestor safe. A writable,
+trusted-owned sticky directory is suitable for traversal only through a
+pre-existing, validated child, not for direct output or creating that child.
+
+Plain `0775` grants write access to the owning group and is rejected even
+on systems with user-private groups. NSS lookups (`getent`, including with
+the files-only backend) describe account data, not the primary and
+supplementary group IDs held by live processes. PAM, `gshadow`/`newgrp`,
+central identity providers and sessions that predate a membership change
+can all make those lookups incomplete as evidence of who can write.
+
+In non-root user scope only, a directory owned by the invoking user may
+pass despite apparent group write. The check requires a valid extended
+POSIX access ACL that matches the directory's mode and shows no effective
+write for the owning group, any named user or group, or others. It does
+not require NSS group lookups. A numeric UID that looks like root or the
+invoking user is not evidence that a named write grant is safe: an
+ID-mapped mount or another alias can present the same inode with different
+ownership mappings.
+The ACL mask caps the permissions of the owning group and named users
+and groups. The displayed group mode bits can represent that mask, not
+the owning group's entry: `group::r-x` and `mask::rwx` can appear as `0775`.
+The check uses the directory's mount and is limited to ext2/ext3/ext4,
+XFS, Btrfs, tmpfs and F2FS; network and unrecognized filesystems do not
+qualify. Plain group write and cases where the ACL cannot be verified are
+rejected. World write is rejected apart from the sticky traversal rule above.
+
+During install planning and before creating entries, the installer checks
+the relevant parent's default ACL, which controls inheritance. It rejects
+effective write grants to the owning group, any named user or group, or
+others, not all default ACLs.
+Existing conflicting registrations and backups with group or other write
+bits (`mode & 0o022`) are rejected even under a safe parent; the access ACL
+exception is for directories only. The tools do not repair unsafe paths
+by changing existing permissions or ownership. The
+[manual path matrix](manual-tests.md#pending-path-permission-validation)
+records what still needs to be verified.
+
+The checks assume a trusted mount and user namespace setup, including any
+aliases to the same files or directories. An allowlisted filesystem does
+not establish that an alias is trustworthy. Installation and removal
+modify entries relative to open, validated directory descriptors. To
+recheck the binding, the tools walk the parent path again and compare its
+device and inode with the open directory, and compare mount IDs when
+available from procfs. Without mount IDs, a mode-only check cannot tell
+apart two mounts of the same inode.
+
+These rechecks can detect a change that is visible when they run, but
+cannot detect every change between checks or undo a write completed before
+a mismatch is detected. The tools still require stable, safe paths and
+mounts. They do not make installation or removal atomic against root or
+a process running as the same user, or prevent those processes from
+changing the registration before the browser uses it.
+
 ## PC/SC compatibility and the separate DigiDoc4 sandbox
 
 The PC/SC client inside each sandbox speaks to the host daemon over its
