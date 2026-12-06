@@ -17,8 +17,10 @@ project's test scope. Use RIA's official ID software installer on
 The [verification record](docs/verification.md) retains
 the historical PikaOS 4 Firefox results for browser discovery only.
 
-If the user installer rejects a group-writable `~/.local` (including `0775`
-with a user-private group), see
+In non-root user scope, the installer can accept user-owned plain `0775`
+paths such as `~/.local` and `~/.mozilla` with a security warning. These
+directories remain group-writable. The installer cannot protect browser
+integration against modification by group writers. See
 [path permission troubleshooting](docs/user-guide.md#path-permission-errors).
 Do not use `sudo` to retry a user installation.
 

@@ -103,11 +103,13 @@ user workflow with `sudo`.
 ### Path permission errors
 
 The browser executes the registered launcher on the host. A private target
-directory does not help if an unsafe ancestor lets someone replace it. A
-plain `0775` directory such as `~/.local` is rejected even if its group
-has the same name as your user and looks private: an account lookup cannot
-prove that no other process holds that group ID. Trust also depends on
-ownership, the other path components, and any access ACL.
+directory does not help if an ancestor lets someone replace it. In non-root
+`--user` scope, the installer can accept plain `0775` directories you own,
+such as `~/.local` and `~/.mozilla`, with a security warning. This is for
+compatibility, not proof the group is private, even if it has your user's
+name. The directories remain group-writable: anyone with that access can
+modify or replace browser integration, which the installer does not protect
+against. Ownership, other path components, and ACL checks still matter.
 
 Start with the exact path reported by the installer. Tools such as
 `namei -l /absolute/path` and, if available, `getfacl -p /absolute/path`
@@ -119,15 +121,16 @@ ask the administrator or use a separate trusted path. Do not recursively
 change permissions or ownership in your home directory.
 
 Trusted-owned `0755` or `0700` directories are suitable when the entire
-path is safe (the inventory directory must still be private). For example,
-`group::r-x` with `mask::rwx` can display as `0775` even though the owning
-group cannot write. This example can pass only if you own the directory
-and run in non-root user scope, the mount is ext2/ext3/ext4, XFS, Btrfs,
-tmpfs or F2FS, and the rest of the access ACL grants no effective write
-to others or to any named user or group. A named write grant is not
-accepted even if the entry's numeric UID matches yours or is `0`. The
-exception does not apply to root-owned directories, system scope, or
-network or unrecognized filesystems.
+path is safe (the inventory directory must still be private). The installer
+can accept `0775` only on ext2/ext3/ext4, XFS, Btrfs, tmpfs or F2FS, where
+it can check for an extended access ACL. With an ACL, `group::r-x` and
+`mask::rwx` can display as `0775` even though the owning group cannot write.
+In non-root user scope, this example can pass if you own the directory
+and the ACL grants no effective write to others or to any named user or
+group. A named write grant is not accepted even if the entry's numeric
+UID matches yours or is `0`. An invalid or unreadable access ACL, or one
+that grants effective write access to the owning group, any named user
+or group, or others, is rejected rather than treated as plain `0775`.
 
 A default ACL controls what newly created entries inherit. When planning
 an install, including a dry run, and before creating entries, the installer

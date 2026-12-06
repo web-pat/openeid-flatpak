@@ -61,8 +61,9 @@ do not touch existing permissions, ownership or ACLs.
 | Fixture | Expected result (pending) |
 |---|---|
 | Trusted `0755` and `0700` ancestors, with some target directories absent, under shell `umask 0002` and separately `umask 0022` | The install, rerun and uninstall work with either umask. Newly created paths are not writable by untrusted users; launcher and manifests have the expected contents and modes, and inventory is private. |
+| Plain `0775` on the invoking user's `~/.local` and `~/.mozilla`, with no extended access ACL on an allowlisted mount, in non-root `--user` scope | Registration, host-file diagnostics and removal accept both paths. Check the security warning identifies the group-writable paths and the risk to browser integration. Modes and ownership remain unchanged; acceptance does not establish that either group is private. |
 | Apparent `0775` from `group::r-x` and `mask::rwx` on an allowlisted mount, in non-root `--user` scope, on an ancestor owned by the invoking user, without effective write for any named user/group or others | Confirm that mode bits report `0775` and `getfacl` shows no effective group write. Registration, host-file diagnostics and removal accept the path without altering the ACL. The same apparent group write does not qualify on a root-owned ancestor, in system scope, or on a mount outside the allowlist. |
-| Plain `0775`, including with a group that looks user-private; an access ACL with effective write for the owning group or any named user/group (including a named UID matching the invoking user or `0`); non-sticky world write; a symlink or an untrusted owner | Reject the path, including when the immediate output directory is itself private. Check there is no launcher or manifest published into the unsafe tree, and no existing registration or backup overwritten. |
+| Plain `0775` on a root-owned path, in system scope, or on a mount outside the allowlist; an invalid or unreadable access ACL on an apparently group-writable path; an access ACL with effective write for the owning group or any named user/group (including a named UID matching the invoking user or `0`); non-sticky world write; a symlink or an untrusted owner | Reject the path, including when the immediate output directory is itself private. Check there is no launcher or manifest published into the unsafe tree, and no existing registration or backup overwritten. |
 | Default ACL on a parent where the installer would create an entry, with and without effective write for the owning group, a named user/group, or others | Reject the effective grant during install dry-run and actual install. A default ACL without such a grant is not itself a reason to reject the path. |
 | Trusted-owned sticky shared directory, with and without a pre-existing safe child | Traverse via the validated child only. Reject direct output, creation of a missing child, and traversal through a symlink or untrusted child. |
 | Conflicting registration or saved backup with group or other write mode bits (for example `0664` or `0646`), under a safe parent | Install with `--replace` refuses the unsafe conflict. Uninstall refuses to restore the unsafe backup and preserves existing files. |
@@ -85,8 +86,9 @@ safe state before cleanup.
    real browser lookup paths. With a trusted bundle and safe ancestors, run
    the full installer dry-run and then install as in the
    [user guide](user-guide.md), not `--integration-only`. Repeat in clean
-   environments under `0002` and `0022`; include the safe ACL case on an
-   allowlisted filesystem with ACL support.
+   environments under `0002` and `0022`; on an allowlisted filesystem with
+   ACL support, include plain user-owned `0775` for `~/.local` and
+   `~/.mozilla`, and the safe ACL case.
 2. Verify the intended Flatpak deployment and run `make doctor` (or
    `./scripts/doctor.sh` with the same path overrides). For alternate XDG
    data/state paths, verify where the launcher, inventory and Flatpak

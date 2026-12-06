@@ -135,7 +135,8 @@ class PathPolicy:
         # main() requires root for system writes. System read-only checks must
         # require root-owned paths even when invoked by an ordinary user.
         self.uid = 0 if system and read_only else os.geteuid()
-        self.acl_exception = not system and self.uid != 0
+        self.group_write_exception = not system and self.uid != 0
+        self.warned_group_write = set()
 
 
 @contextlib.contextmanager
@@ -212,19 +213,21 @@ def acl_writer(acl, perms):
 
 
 def access_acl_check(path, fd, s):
-    # The group mode bits may be a Linux POSIX ACL mask, not a grant to
-    # the owning group. Require positive ACL evidence on a known filesystem:
-    # NSS cannot establish who can hold a GID in live kernel credentials.
+    """Validate the access ACL, returning whether group write is a plain mode grant."""
+    # The group mode bits may be a POSIX ACL mask. Treat ENODATA as an
+    # authoritative absence of an extended ACL only on known filesystems.
+    # This says nothing about who can hold the owning GID.
     try:
         if not acl_filesystem(fd):
             raise ValueError("filesystem not verified for POSIX ACLs")
         with readable_directory(fd) as opened:
             try:
-                acl = parse_acl(os.getxattr(opened, "system.posix_acl_access"))
+                data = os.getxattr(opened, "system.posix_acl_access")
             except OSError as err:
                 if err.errno == errno.ENODATA:
-                    raise ValueError("no extended POSIX access ACL") from err
+                    return True
                 raise
+        acl = parse_acl(data)
         perms = acl_object_perms(acl)
         mode = (perms[ACL_USER_OBJ] << 6) | (perms.get(ACL_MASK, perms[ACL_GROUP_OBJ]) << 3) | perms[ACL_OTHER]
         if ACL_MASK not in perms or mode != (s.st_mode & 0o777):
@@ -234,13 +237,14 @@ def access_acl_check(path, fd, s):
     if writer := acl_writer(acl, perms):
         raise ValueError(f"unsafe group-writable directory: {path} (POSIX ACL grants write to {writer}); "
                          f"{PATH_ALTERNATIVES}")
+    return False
 
 
-def default_acl_check(path, fd, used_acl_exception):
+def default_acl_check(path, fd, require_acl_support):
     try:
         data = os.getxattr(fd, "system.posix_acl_default")
     except OSError as err:
-        if err.errno == errno.ENODATA or (err.errno == errno.ENOTSUP and not used_acl_exception):
+        if err.errno == errno.ENODATA or (err.errno == errno.ENOTSUP and not require_acl_support):
             return None
         raise ValueError(f"cannot verify default POSIX ACL: {path} ({err}); {PATH_ALTERNATIVES}") from err
     try:
@@ -269,10 +273,16 @@ def directory_access(path, fd, final, policy):
             return True, False
         if s.st_mode & 0o002:
             raise ValueError(f"world-writable directory: {path}; {PATH_ALTERNATIVES}")
-        if not policy.acl_exception or s.st_uid != policy.uid:
-            raise ValueError(f"group-writable directory: {path} (ACL exception is only for user-owned "
+        if not policy.group_write_exception or s.st_uid != policy.uid:
+            raise ValueError(f"group-writable directory: {path} (exception is only for user-owned "
                              f"directories in non-root user scope); {PATH_ALTERNATIVES}")
-        access_acl_check(path, fd, s)
+        # Linux treats leading slashes alike; normalize only the warning key.
+        warning_key = "/" + str(path).lstrip("/")
+        if access_acl_check(path, fd, s) and warning_key not in policy.warned_group_write:
+            print(f"warning: group-writable directory: {path} (owning group GID {s.st_gid}); "
+                  "group members can modify or replace browser registrations or the launcher. "
+                  "If unintended, remove group write permission or choose trusted paths.", file=sys.stderr)
+            policy.warned_group_write.add(warning_key)
         return False, True
     return False, False
 
@@ -323,7 +333,7 @@ def directory_walk(directory, *, create=False, plan_create=False, mode=0o755, po
     current = Path(directory.anchor)
     fd = os.open(current, DIR_PATH)
     try:
-        sticky, used_acl_exception = directory_access(current, fd, current == directory, policy)
+        sticky, require_acl_support = directory_access(current, fd, current == directory, policy)
         if anchor is not None:
             anchor.check(current, fd)
         for name in directory.parts[1:]:
@@ -342,7 +352,7 @@ def directory_walk(directory, *, create=False, plan_create=False, mode=0o755, po
                                      f"{parent}; {PATH_ALTERNATIVES}") from None
                 if create or plan_create:
                     with readable_directory(fd) as opened:
-                        default = default_acl_check(parent, opened, used_acl_exception)
+                        default = default_acl_check(parent, opened, require_acl_support)
                         requested = new_directory_mode(mode, current, default)
                         if create:
                             verify_parent(parent, fd, policy, anchor=anchor)
@@ -362,7 +372,7 @@ def directory_walk(directory, *, create=False, plan_create=False, mode=0o755, po
             fd = child
             # Always check every component: an earlier private directory is
             # not evidence that a later writable directory is safe.
-            sticky, used_acl_exception = directory_access(current, fd, current == directory, policy)
+            sticky, require_acl_support = directory_access(current, fd, current == directory, policy)
             if anchor is not None:
                 anchor.check(current, fd)
         yield fd, current, fd
@@ -439,8 +449,8 @@ def read_at(p, parent_fd, owner):
         entry = os.stat(p.name, dir_fd=parent_fd, follow_symlinks=False)
     except FileNotFoundError:
         return None
-    # Avoid opening devices and FIFOs. A checked parent excludes untrusted
-    # writers to its directory entries; still validate the opened inode.
+    # Check before opening to avoid devices and FIFOs. Entries can still
+    # change, especially in warned group-writable paths; validate the opened inode.
     validate(entry)
     fd = os.open(p.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
     with os.fdopen(fd, "rb") as src:

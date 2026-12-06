@@ -47,12 +47,12 @@ who built the bundle.
 
 ## Host path safety
 
-Do not relax path checks for a user-private group based on a matching name,
-numeric UID/GID, or apparently empty membership. Those are not checks of
-the current kernel credentials of other processes. See the [security
-boundary](architecture.md#host-path-trust) for the ACL-based policy. The
-exception does not require NSS group lookups; it requires positive ACL
-evidence on an allowlisted filesystem in non-root user scope.
+In non-root user scope, accepting a user-owned plain `0775` directory with a
+warning is a compatibility decision, not a trust decision. A matching name,
+numeric UID/GID, or apparently empty membership does not establish that the
+group is private. On an allowlisted filesystem, distinguish a confirmed
+absence of an extended ACL from the separate mask-only case, which still
+requires positive ACL evidence. See the [security boundary](architecture.md#host-path-trust).
 Keep existing directory modes, ownership and ACLs unchanged; handling
 new directories safely under the caller's `umask` is a separate concern.
 

@@ -253,7 +253,7 @@ class FixtureInstallerTests(PrivateHome):
         # Simulate records/errors that an ordinary test account cannot provide
         # via the actual kernel. The directory, ACL, and CLI remain real.
         driver = """
-import errno, grp, os, pwd, runpy, sys
+import errno, grp, io, os, pwd, runpy, sys
 from contextlib import ExitStack
 from unittest import mock
 script, directory, scenario = sys.argv[1:]
@@ -269,7 +269,7 @@ def is_fixture(st):
 class FixtureStat:
     def __init__(self, st):
         self.st = st
-        self.st_uid = foreign_uid if scenario == 'foreign-owner' else st.st_uid
+        self.st_uid = {'foreign-owner': foreign_uid, 'root-owner': 0}.get(scenario, st.st_uid)
         self.st_gid = foreign_gid if scenario == 'foreign-group' else st.st_gid
     def __getattr__(self, name):
         return getattr(self.st, name)
@@ -285,12 +285,14 @@ def getxattr(path, name, **kwargs):
         if is_fixture(st):
             if scenario == 'acl-unreadable':
                 raise OSError(errno.EIO, 'fixture ACL read failed')
+            if scenario == 'acl-unsupported':
+                raise OSError(errno.EOPNOTSUPP, 'fixture ACL read unsupported')
             return b'\\xff\\xff\\xff\\xff'  # unknown ACL encoding version
     return real_getxattr(path, name, **kwargs)
 def passwd(name, uid, gid):
     return pwd.struct_passwd((name, 'x', uid, gid, '', '/', '/bin/false'))
 with ExitStack() as stack:
-    if scenario in ('foreign-owner', 'foreign-group'):
+    if scenario in ('foreign-owner', 'root-owner', 'foreign-group'):
         for name in ('stat', 'lstat', 'fstat'):
             stack.enter_context(mock.patch.object(os, name, stat_overlay(getattr(os, name))))
     if scenario in ('upg', 'shared-primary', 'shared-supplementary', 'foreign-group'):
@@ -304,7 +306,18 @@ with ExitStack() as stack:
         stack.enter_context(mock.patch.multiple(pwd, getpwall=mock.Mock(return_value=accounts),
                                                 getpwuid=mock.Mock(side_effect={p.pw_uid:p for p in accounts}.__getitem__),
                                                 getpwnam=mock.Mock(side_effect={p.pw_name:p for p in accounts}.__getitem__)))
-    if scenario.startswith('acl-'):
+    if scenario == 'nss-unavailable':
+        def unexpected_lookup(*args):
+            raise AssertionError('directory admission must not consult NSS')
+        for module, names in ((grp, ('getgrall', 'getgrgid', 'getgrnam')),
+                              (pwd, ('getpwall', 'getpwuid', 'getpwnam'))):
+            stack.enter_context(mock.patch.multiple(module, **dict.fromkeys(names, unexpected_lookup)))
+    if scenario == 'acl-mount-unverified':
+        real_open = open
+        def open_without_mountinfo(path, *args, **kwargs):
+            return io.BytesIO() if path == '/proc/self/mountinfo' else real_open(path, *args, **kwargs)
+        stack.enter_context(mock.patch('builtins.open', open_without_mountinfo))
+    elif scenario.startswith('acl-'):
         stack.enter_context(mock.patch.object(os, 'getxattr', getxattr))
     sys.argv = [script, 'install', '--user', '--integration-only', '--dry-run',
                 '--firefox-dir', directory]
@@ -312,10 +325,21 @@ with ExitStack() as stack:
 """
         p = self.invoke([sys.executable, "-I", "-c", driver, ROOT / "scripts/host.py",
                          dest, scenario], check=False)
-        self.assertNotEqual(p.returncode, 0, p.stdout)
-        self.assertIn(os.fsencode(dest), p.stderr)
         self.assertEqual(list(dest.iterdir()), [])
         return p
+
+    def assert_group_write_warnings(self, p, directories):
+        warnings = [line for line in p.stderr.splitlines() if line.lower().startswith(b"warning:")]
+        self.assertEqual(len(warnings), len(directories), p.stderr)
+        for path in directories:
+            path_field = rb"(?<!\S)/?" + re.escape(os.fsencode(path)) + rb"(?=[: \t)]|$)"
+            matches = [line for line in warnings if re.search(path_field, line)]
+            self.assertEqual(len(matches), 1, p.stderr)
+            self.assertRegex(matches[0], rb"(?i)group.writable")
+            self.assertRegex(matches[0], rb"(?i)group members.*(?:modify|replace)")
+            self.assertRegex(matches[0], rb"(?i)registrations")
+            self.assertRegex(matches[0], rb"(?i)launcher")
+            self.assertNotRegex(matches[0], rb"(?i)(?:only member|(?:exclusive|private|single.user) group)")
 
     def test_registration_idempotence_and_removal(self):
         self.install("--dry-run")
@@ -536,18 +560,18 @@ with mock.patch.object(host, 'install_apps', install_apps), \\
             self.assertFalse(path.exists())
 
     def test_unsafe_ancestor_rejected_even_with_private_child(self):
-        for mode in (0o775, 0o777):
-            with self.subTest(mode=oct(mode)):
-                ancestor = self.policy_directory(f"ancestor-{mode:o}", mode)
-                child = ancestor / "private-child"
-                child.mkdir(mode=0o700)
-                self.assert_rejected_directory(child, ancestor)
+        ancestor = self.policy_directory("world-writable-ancestor", 0o777)
+        child = ancestor / "private-child"
+        child.mkdir(mode=0o700)
+        self.assert_rejected_directory(child, ancestor, diagnostic=rb"world.writable")
 
-    def test_private_ancestor_does_not_authorize_later_group_write(self):
-        dest = self.home / "later-group-write"
+    def test_private_ancestor_does_not_authorize_later_acl_write_grant(self):
+        if os.geteuid() == 0:
+            self.skipTest("access ACL exception is for non-root user scope")
+        dest = self.home / "later-acl-write"
         dest.mkdir()
-        dest.chmod(0o775)
-        self.assert_rejected_directory(dest, diagnostic=rb"group.writable")
+        self.set_acl(dest, group=5, mask=7, named_group=(os.getegid(), 7), expected_mode=0o775)
+        self.assert_rejected_directory(dest, diagnostic=rb"ACL grants write")
 
     def test_sticky_ancestor_permits_existing_owned_child(self):
         sticky = self.policy_directory("sticky", 0o1777)
@@ -580,17 +604,35 @@ with mock.patch.object(host, 'install_apps', install_apps), \\
         self.assertEqual(list(safe.iterdir()), [])
 
     def test_foreign_owner_is_rejected(self):
-        dest = self.policy_directory("foreign-owner", 0o755)
-        p = self.directory_policy_probe(dest, "foreign-owner")
-        self.assertRegex(p.stderr, rb"unsafe directory")
+        for mode in (0o755, 0o775):
+            with self.subTest(mode=oct(mode)):
+                dest = self.policy_directory(f"foreign-owner-{mode:o}", mode)
+                p = self.directory_policy_probe(dest, "foreign-owner")
+                self.assertNotEqual(p.returncode, 0, p.stdout)
+                self.assertIn(os.fsencode(dest), p.stderr)
+                self.assertRegex(p.stderr, rb"unsafe directory owner")
 
-    def test_nss_records_do_not_authorize_plain_group_write(self):
+    def test_root_owned_plain_775_is_rejected_in_user_scope(self):
+        dest = self.policy_directory("root-owned-775", 0o775)
+        p = self.directory_policy_probe(dest, "root-owner")
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn(os.fsencode(dest), p.stderr)
+        self.assertRegex(p.stderr, rb"group.writable")
+
+    def test_plain_group_write_warns_without_relying_on_nss_membership(self):
+        if os.geteuid() == 0:
+            self.skipTest("plain group write exception is for non-root user scope")
         dest = self.policy_directory("plain-775", 0o775)
         self.assertNotIn("system.posix_acl_access", os.listxattr(dest))
-        for scenario in ("upg", "shared-primary", "shared-supplementary", "foreign-group"):
+        warnings = self.install("--firefox-dir", dest, "--dry-run").stderr
+        for scenario in ("upg", "shared-primary", "shared-supplementary", "foreign-group",
+                         "nss-unavailable"):
             with self.subTest(scenario=scenario):
                 p = self.directory_policy_probe(dest, scenario)
-                self.assertRegex(p.stderr, rb"group.writable")
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assert_group_write_warnings(p, (dest,))
+                if scenario != "foreign-group":  # this fixture changes the reported GID
+                    self.assertEqual(p.stderr, warnings)
 
     def test_exact_775_acl_mask_is_not_itself_a_write_grant(self):
         if os.geteuid() == 0:
@@ -657,12 +699,12 @@ with mock.patch.object(host, 'install_apps', install_apps), \\
         inventory = state / "openeid-flatpak/inventory.json"
         with mock.patch.dict(self.env):
             del self.env["XDG_DATA_HOME"], self.env["XDG_STATE_HOME"]
-            self.install("--dry-run")
+            self.assert_group_write_warnings(self.install("--dry-run"), ())
             self.assertEqual(list(share.iterdir()), [])
             self.assertEqual(list(state.iterdir()), [])
             self.assertFalse(self.ff.exists())
             self.assertEqual(metadata(), before)
-            self.install()
+            self.assert_group_write_warnings(self.install(), ())
             self.assertEqual(Path(json.loads(self.ff.read_bytes())["path"]), launcher)
             self.assertTrue(launcher.is_file())
             self.assertTrue(inventory.is_file())
@@ -671,15 +713,108 @@ with mock.patch.object(host, 'install_apps', install_apps), \\
         self.assertTrue(all(not p.exists() for p in (launcher, inventory, self.ff)))
         self.assertEqual(metadata(), before)
 
-    def test_unreadable_or_unrecognized_acl_is_not_authorization(self):
+    def test_default_layout_accepts_plain_775_directories_with_deduplicated_warnings(self):
+        if os.geteuid() == 0:
+            self.skipTest("plain group write exception is for non-root user scope")
+        local = self.home / ".local"
+        share, state = local / "share", local / "state"
+        dirs = (local, share, state, self.home / ".mozilla", self.home / ".config")
+        for path in dirs:
+            path.mkdir()
+            path.chmod(0o775)
+            for attr in ("system.posix_acl_access", "system.posix_acl_default"):
+                with self.assertRaises(OSError) as exc:
+                    os.getxattr(path, attr)
+                if exc.exception.errno in (errno.ENOSYS, errno.EOPNOTSUPP):
+                    self.skipTest(f"{attr} unsupported on fixture filesystem: {exc.exception}")
+                self.assertEqual(exc.exception.errno, errno.ENODATA)
+            self.assertEqual(path.stat().st_uid, os.geteuid())
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o775)
+
+        def metadata():
+            return {p: (p.stat().st_mode, p.stat().st_ino,
+                        tuple(sorted(a for a in os.listxattr(p) if a.startswith("system.posix_acl_"))))
+                    for p in dirs}
+
+        def installed_files():
+            return {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in files}
+
+        before = metadata()
+        launcher = share / "openeid-flatpak/web-eid"
+        inventory = state / "openeid-flatpak/inventory.json"
+        files = (launcher, inventory, self.ff, self.chrome, self.chromium)
+        with mock.patch.dict(self.env):
+            del self.env["XDG_DATA_HOME"], self.env["XDG_STATE_HOME"], self.env["XDG_CONFIG_HOME"]
+            for scope in (("--user",), ()):
+                p = self.invoke([ROOT / "scripts/install.sh", *scope,
+                                 "--integration-only", "--dry-run"])
+                self.assert_group_write_warnings(p, dirs)
+                self.assertEqual(set(self.home.rglob("*")), set(dirs))
+                self.assertEqual(metadata(), before)
+
+            p = self.install()
+            self.assert_group_write_warnings(p, dirs)
+            for manifest in (self.ff, self.chrome, self.chromium):
+                self.assertEqual(Path(json.loads(manifest.read_bytes())["path"]), launcher)
+            installed = installed_files()
+            self.assertEqual(metadata(), before)
+
+            self.fake("pcsc_scan", """test "$1" = -r && printf '0: Fixture reader\\n'""")
+            with socket.socket(socket.AF_UNIX) as sock:
+                sock.bind(self.env["PCSCLITE_CSOCK_NAME"])
+                p = self.script("doctor", check=False)
+            # Doctor checks the launcher and browser manifests, not inventory.
+            self.assert_group_write_warnings(p, tuple(path for path in dirs if path != state))
+            errors = [line for line in p.stderr.splitlines() if line.startswith(b"CHECK:")]
+            if os.access("/usr/bin/flatpak", os.X_OK):
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertIn(b"local checks passed", p.stdout)
+                self.assertEqual(errors, [])
+            else:
+                # Offline fixtures also run on hosts without the absolute path
+                # that the real launcher (but not the fixture) requires.
+                self.assertEqual(p.returncode, 1, p.stderr)
+                self.assertEqual(errors, [b"CHECK: launcher requires executable /usr/bin/flatpak"])
+            self.assertEqual(installed_files(), installed)
+            self.assertEqual(metadata(), before)
+
+            p = self.script("uninstall", "--dry-run")
+            self.assert_group_write_warnings(p, dirs)
+            self.assertEqual(installed_files(), installed)
+            self.assertEqual(metadata(), before)
+            p = self.script("uninstall")
+            self.assert_group_write_warnings(p, dirs)
+        self.assertTrue(all(not p.exists() for p in files))
+        self.assertEqual(metadata(), before)
+
+    def test_group_write_warning_deduplicates_leading_slash_aliases(self):
+        if os.geteuid() == 0:
+            self.skipTest("plain group write exception is for non-root user scope")
+        local = self.home / ".local"
+        local.mkdir()
+        local.chmod(0o775)
+        # State and launcher traverse the same .local via different spellings.
+        with mock.patch.dict(self.env, {"XDG_STATE_HOME": "/" + str(local / "state")}):
+            p = self.install("--dry-run")
+        self.assert_group_write_warnings(p, (local,))
+        self.assertIn(os.fsencode(local / "share/openeid-flatpak/web-eid"), p.stdout)
+        self.assertEqual(list(local.iterdir()), [])
+
+    def test_unreadable_unsupported_or_unrecognized_acl_is_not_authorization(self):
         if os.geteuid() == 0:
             self.skipTest("access ACL exception is for non-root user scope")
         dest = self.policy_directory("acl-unknown", 0o755)
         self.set_acl(dest, group=5, mask=7, expected_mode=0o775)
-        for scenario in ("acl-unreadable", "acl-malformed"):
+        diagnostics = {"acl-unreadable": b"fixture ACL read failed",
+                       "acl-unsupported": b"fixture ACL read unsupported",
+                       "acl-malformed": b"invalid POSIX ACL encoding",
+                       "acl-mount-unverified": b"filesystem not verified for POSIX ACLs"}
+        for scenario, diagnostic in diagnostics.items():
             with self.subTest(scenario=scenario):
                 p = self.directory_policy_probe(dest, scenario)
-                self.assertRegex(p.stderr, rb"fixture ACL read failed|invalid POSIX ACL encoding")
+                self.assertNotEqual(p.returncode, 0, p.stdout)
+                self.assertIn(os.fsencode(dest), p.stderr)
+                self.assertIn(diagnostic, p.stderr)
 
     def test_default_acl_is_checked_before_directory_creation(self):
         ancestor = self.policy_directory("inheritable-acl", 0o755)
@@ -689,6 +824,16 @@ with mock.patch.object(host, 'install_apps', install_apps), \\
         self.install("--firefox-dir", existing)
         self.assertTrue((existing / self.ff.name).is_file())
         self.script("uninstall")
+        missing = ancestor / "would-inherit"
+        self.assert_rejected_directory(missing, ancestor, diagnostic=rb"default POSIX ACL")
+        self.assertFalse(missing.exists())
+
+    def test_plain_775_does_not_authorize_unsafe_default_acl(self):
+        if os.geteuid() == 0:
+            self.skipTest("plain group write exception is for non-root user scope")
+        ancestor = self.policy_directory("plain-775-inheritable-acl", 0o775)
+        self.set_acl(ancestor, group=7, mask=7, default=True, expected_mode=0o775)
+        self.assertNotIn("system.posix_acl_access", os.listxattr(ancestor))
         missing = ancestor / "would-inherit"
         self.assert_rejected_directory(missing, ancestor, diagnostic=rb"default POSIX ACL")
         self.assertFalse(missing.exists())
@@ -759,14 +904,14 @@ esac
         self.install("--firefox-dir", dest)
         manifest = dest / self.ff.name
         launcher = Path(json.loads(manifest.read_bytes())["path"])
-        paths = (manifest, self.chromium, self.chrome, launcher)
+        inventory = Path(self.env["XDG_STATE_HOME"]) / "openeid-flatpak/inventory.json"
+        paths = (manifest, self.chromium, self.chrome, launcher, inventory)
         before = {path: path.read_bytes() for path in paths}
-        dest.chmod(0o775)  # plain mode; no ACL identifies a narrower writer set
+        dest.chmod(0o777)
         p = self.script("doctor", "--firefox-dir", dest, check=False)
         self.assertNotEqual(p.returncode, 0, p.stdout)
         details = [line for line in p.stderr.splitlines() if os.fsencode(dest) in line]
-        self.assertTrue(any(re.search(rb"group.writ|ACL|unsafe directory", line, re.I)
-                            for line in details), p.stderr)
+        self.assertTrue(any(b"world-writable" in line for line in details), p.stderr)
         for args in (("--dry-run",), ()):
             with self.subTest(dry_run=bool(args)):
                 p = self.script("uninstall", *args, check=False)
@@ -972,6 +1117,14 @@ with mock.patch.object(host, 'Layout', stage), mock.patch.object(os, 'geteuid', 
     def test_system_scope_disallows_group_write_even_with_safe_user_acl(self):
         dest = self.policy_directory("system-with-access-acl", 0o755)
         self.set_acl(dest, group=5, mask=7, expected_mode=0o775)
+        p = self.staged_system_install("--firefox-dir", dest, check=False)
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn(os.fsencode(dest), p.stderr)
+        self.assertRegex(p.stderr, rb"group.writable")
+        self.assertEqual(list(dest.iterdir()), [])
+
+    def test_system_scope_disallows_plain_775(self):
+        dest = self.policy_directory("system-without-access-acl", 0o775)
         p = self.staged_system_install("--firefox-dir", dest, check=False)
         self.assertNotEqual(p.returncode, 0, p.stdout)
         self.assertIn(os.fsencode(dest), p.stderr)
