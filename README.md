@@ -45,7 +45,7 @@ relicense bundled or separately installed components.
 
 - [x] Build verification tests passed
 - [ ] Complete Flatpak installation validation across the remaining in-scope configurations
-- [ ] Open eID authentication, signing operational
+- [x] Open eID authentication, signing operational
 
 ### Public Flatpak distribution TODO
 
