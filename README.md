@@ -25,6 +25,7 @@ integration against modification by group writers. See
 Do not use `sudo` to retry a user installation.
 
 ### Host smart-card setup on Debian 13
+See this [blogpost](https://www.patrickweber.info/en/estonian-id-card-open-eid-flatpak-linux/) for **user installation instructions**.
 
 A fresh Debian 13 installation needed additional host PC/SC setup. Install
 the packages on the host and check whether the daemon is running:
