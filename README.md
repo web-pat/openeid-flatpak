@@ -17,13 +17,6 @@ project's test scope. Use RIA's official ID software installer on
 The [verification record](docs/verification.md) retains
 the historical PikaOS 4 Firefox results for browser discovery only.
 
-In non-root user scope, the installer can accept user-owned plain `0775`
-paths such as `~/.local` and `~/.mozilla` with a security warning. These
-directories remain group-writable. The installer cannot protect browser
-integration against modification by group writers. See
-[path permission troubleshooting](docs/user-guide.md#path-permission-errors).
-Do not use `sudo` to retry a user installation.
-
 ### Host smart-card setup on Debian 13 trixie
 See this [blogpost](https://www.patrickweber.info/en/estonian-id-card-open-eid-flatpak-linux/) for **user installation instructions**.
 
