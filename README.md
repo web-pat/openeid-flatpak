@@ -24,7 +24,7 @@ integration against modification by group writers. See
 [path permission troubleshooting](docs/user-guide.md#path-permission-errors).
 Do not use `sudo` to retry a user installation.
 
-### Host smart-card setup on Debian 13
+### Host smart-card setup on Debian 13 trixie
 See this [blogpost](https://www.patrickweber.info/en/estonian-id-card-open-eid-flatpak-linux/) for **user installation instructions**.
 
 A fresh Debian 13 installation needed additional host PC/SC setup. Install
@@ -78,6 +78,10 @@ This is the plan, not a live update channel; all work below is pending.
   from measured install and update downloads before launch; monitor both
   after launch against the [GitHub Pages limits](https://docs.github.com/en/pages/getting-started-with-github-pages/github-pages-limits):
   a 1 GB maximum published site size and a 100 GB/month soft bandwidth limit.
+
+
+### When to update this Flatpak
+This repository packages the native host that Firefox or Chromium launches. *DigiDoc4* comes from Flathub as a flatpak installed alongside. The Web eID extension updates through the browser, and the host PC/SC service and reader drivers update through the distro. Those components can change independently.
 
 # Disclaimer of Warranty and Limitation of Liability
 
