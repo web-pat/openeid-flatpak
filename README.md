@@ -9,13 +9,10 @@ Start with the [user guide](docs/user-guide.md). For packaging and maintenance,
 see the [developer guide](docs/developer-guide.md), [architecture and security
 boundaries](docs/architecture.md), and [manual validation matrix](docs/manual-tests.md).
 
-Most manual checks passed on Debian 13 with native Firefox ESR, but the
-full end-to-end checklist has not passed. The [manual validation matrix](docs/manual-tests.md)
+Manual checks passed on Debian 13 with native Firefox. Other Browsers are supported but have yet to pass the full checklist. The [manual validation matrix](docs/manual-tests.md)
 records which checks are still pending. PikaOS and Ubuntu are outside this
 project's test scope. Use RIA's official ID software installer on
 [Ubuntu releases supported by RIA](https://www.id.ee/en/id-software/id-software-computers/supported-operating-systems).
-The [verification record](docs/verification.md) retains
-the historical PikaOS 4 Firefox results for browser discovery only.
 
 ### Host smart-card setup on Debian 13 trixie
 See this [blogpost](https://www.patrickweber.info/en/estonian-id-card-open-eid-flatpak-linux/) for **user installation instructions**.
@@ -34,12 +31,6 @@ for reader drivers and testing the reader on the host.
 
 The project's packaging is [Apache-2.0 licensed](LICENSE); that licence does not
 relicense bundled or separately installed components.
-
-## Pre-release checklist
-
-- [x] Build verification tests passed
-- [ ] Complete Flatpak installation validation across the remaining in-scope configurations
-- [x] Open eID authentication, signing operational
 
 ### Public Flatpak distribution TODO
 
